@@ -5,7 +5,7 @@ MODULE PhotonPhotonFlux
   USE interpolation
   USE InelasticFlux,ONLY:PhotonNumberDensity_inelastic_proton,PhotonFlux_proton_inelastic_nob,inel_fast_prepare_rows,&
        inel_rhohat,inel_rhohat_cached,elastic_rhohat,inel_rhohat_key,nucleus_rhohat,nucleus_rhohat_cached,&
-       elastic_rhohat_cached,vec_cache_get,vec_cache_put
+       elastic_rhohat_cached,vec_cache_get,vec_cache_put,inel_MSbar_counterterm
   IMPLICIT NONE
   PRIVATE
   PUBLIC::alphaem_elasticphoton,alpha_running4photon,GENERATE_PROTON_FLUX_GRID
@@ -17,13 +17,38 @@ MODULE PhotonPhotonFlux
   ! final state of the protons (pp, and pA with the Woods-Saxon profile), P = P_NOHAD: 0 el-el P (elastic only,
   ! default); 1 (el-inel + inel-el) P; 2 (el-el + el-inel + inel-el) (1-P) + inel-inel; 3 all without survival factor
   ! (0+1+2 = 3). In pA only the proton has an inelastic photon (the nucleus coherent only): 1 inel-el P, 2 (el-el +
-  ! inel-el) (1-P), 3 (el + inel) el. The inelastic photon (InelasticFlux) at the scale mu = W_gammagamma
-  ! (mu2 = x1 x2 s_NN); the elastic one as set by the switches above
+  ! inel-el) (1-P), 3 (el + inel) el. The inelastic photon (InelasticFlux) at the scale mu of photon_scale_mode
+  ! (default mu = W_gammagamma, mu2 = x1 x2 s_NN); the elastic one as set by the switches above
   INTEGER,PUBLIC::photon_final_state=0
+  ! scale mu of the photon-photon fluxes: of the inelastic photons (k_T < mu, LUXqed MSbar at mu) and, with
+  ! alpha_running4photon, of the normalisation alpha(0)/alpha(mu2) of every photon (the hard process then uses alpha(mu2)):
+  ! photon_scale_mode 0: mu = W_gammagamma (default), 1: mu = photon_scale*W_gammagamma, 2: mu = photon_scale (GeV, fixed),
+  ! 3: mu = photon_scale (GeV) read at every call (a scale that changes event by event, e.g. from the final state).
+  ! Rules 0-2 depend on x1 x2 only: the photon-photon grids are two-dimensional (x1, x2), valid for the rule, and the
+  ! grids that depend on mu are rebuilt when the rule changes. Rule 3 (2026-11-30): the grids of states 1-3 are
+  ! three-dimensional (x1, x2, mu): two-dimensional grids at fixed mu (slices, filled lazily as the others) on the nodes
+  ! log10 mu2 = k/PSG_NPD, Lagrange in log10 mu2 over PSG_NI slices around mu (psg_flux3); state 0 (FFE) and the
+  ! normalisation alpha(0)/alpha(mu2) of the elastic photons at the mu of each call. Without the grid
+  ! (GENERATE_PhotonPhotonFlux_GRID = .FALSE.) rules 2 and 3 are the same.
+  INTEGER,PUBLIC::photon_scale_mode=0
+  REAL(KIND(1d0)),PUBLIC::photon_scale=1d0
+  ! photon_scale_mode 3: the slices of the (x1, x2, mu) grids, per collision (1 pp, 2 pA Woods-Saxon); slot 0 holds the
+  ! two-dimensional grid of the other rules; PSG_NSL slices at most (the oldest reused)
+  INTEGER,PARAMETER,PRIVATE::PSG_NPD=8,PSG_NI=4,PSG_NSL=96
+  TYPE,PRIVATE::psg_slice_t
+     INTEGER::key=HUGE(1),init=0,MX=0,MY=0,MX_save=0,MY_save=0,gstate=0,gmode=0
+     REAL(KIND(1d0))::xmin=1d-8,gscale=1d0
+     LOGICAL::gct=.TRUE.
+     REAL(KIND(1d0)),DIMENSION(:),ALLOCATABLE::XD_1D,YD_1D
+     REAL(KIND(1d0)),DIMENSION(:,:),ALLOCATABLE::ZD,ZD_save
+  END TYPE psg_slice_t
+  TYPE(psg_slice_t),DIMENSION(0:PSG_NSL,2),SAVE,PRIVATE::psg_st
+  INTEGER,DIMENSION(2),SAVE,PRIVATE::psg_cur=0,psg_next=0
+  INTEGER,SAVE,PRIVATE::psg_sel=0 ! the slot a grid function is asked for (0: the two-dimensional grid)
   REAL(KIND(1d0)),PRIVATE::mu2_photon=0d0 ! the scale of the inelastic photons in PhotonPhotonFlux_pp_fxn (GeV^2)
   ! alpha_norm_mu(mu2_photon) of ElasticFlux (the MU2 argument of the elastic proton functions): with alpha_running4photon
   ! each elastic photon (proton and nucleus) of the photon-photon fluxes is normalised to alpha(mu2) as the inelastic
-  ! one (LUXqed, MSbar at mu = W), so the hard process uses alpha(mu2); 1 with fixed alpha
+  ! one (LUXqed, MSbar at mu, photon_scale_mode), so the hard process uses alpha(mu2); 1 with fixed alpha
   REAL(KIND(1d0)),PRIVATE::ael_photon=1d0
   ! pp and pA with the exact proton distribution (USE_EXACT_ELASTIC4PHOTON): the proton b integrals start at EXACT_BLOW
   ! times the lower limit of the small-x approximation (0.1 Rproton), as below it lies up to 9% of the flux at x = 0.5;
@@ -355,7 +380,7 @@ CONTAINS
     RETURN
   END FUNCTION PNOHAD_pA_WoodsSaxon
 
-  FUNCTION PhotonPhotonFlux_pp(x1,x2,FORCEPNOHAD1)
+  RECURSIVE FUNCTION PhotonPhotonFlux_pp(x1,x2,FORCEPNOHAD1)
     IMPLICIT NONE
     REAL(KIND(1d0))::PhotonPhotonFlux_pp
     REAL(KIND(1d0)),INTENT(IN)::x1,x2
@@ -384,8 +409,10 @@ CONTAINS
     REAL(KIND(1d0)),DIMENSION(1)::XI,YI,ZI
     REAL(KIND(1d0))::pnohadval
     LOGICAL::force_pnohad1
-    INTEGER::gstate=0,gsel
-    SAVE gstate
+    INTEGER::gstate=0,gsel,gmode=0
+    REAL(KIND(1d0))::gscale=1d0
+    LOGICAL::gct=.TRUE.
+    SAVE gstate,gmode,gscale,gct
     REAL(KIND(1d0)),PARAMETER::ZUNSET=-HUGE(1d0) ! (M11) a node of the grid not computed yet
     LOGICAL::lazy
     IF(.NOT.print_banner)THEN
@@ -415,12 +442,28 @@ CONTAINS
        PhotonPhotonFlux_pp=0d0
        RETURN
     ENDIF
-    IF(gstate.NE.photon_final_state)THEN
-       ! a new grid for another final state
+    ! (2026-11-30) photon_scale_mode 3 with the grid (states 1-3): the (x1, x2, mu) grid, from the two-dimensional
+    ! grids at fixed mu of this function (slices, psg_flux3); each call below works on the grid of the slot psg_sel
+    force_pnohad1=.FALSE.
+    IF(PRESENT(FORCEPNOHAD1))force_pnohad1=FORCEPNOHAD1
+    IF(photon_scale_mode.EQ.3.AND.psg_sel.EQ.0.AND.GENERATE_PhotonPhotonFlux_GRID.AND..NOT.force_pnohad1&
+         .AND..NOT.ffe_supported())THEN
+       PhotonPhotonFlux_pp=psg_flux3(1,x1,x2)
+       RETURN
+    ENDIF
+    CALL psg_swap(1,init,xmin,MX,MY,MX_save,MY_save,gstate,gmode,gscale,gct,XD_1D,YD_1D,ZD,ZD_save)
+    IF(gstate.NE.photon_final_state.OR.((photon_final_state.NE.0.OR.alpha_running4photon).AND.&
+         (gmode.NE.photon_scale_mode.OR.gscale.NE.photon_scale)).OR.&
+         (photon_final_state.NE.0.AND.(gct.NEQV.inel_MSbar_counterterm)))THEN
+       ! a new grid for another final state or (if the grid depends on mu) another scale rule, or (states 1-3) the
+       ! MSbar counterterm of the inelastic photon switched
        init=0
        MX_save=0
        MY_save=0
        gstate=photon_final_state
+       gmode=photon_scale_mode
+       gscale=photon_scale
+       gct=inel_MSbar_counterterm
     ENDIF
     IF(.NOT.PRESENT(FORCEPNOHAD1))THEN
        force_pnohad1=.FALSE.
@@ -970,6 +1013,9 @@ CONTAINS
     LOGICAL::force_pnohad1
     LOGICAL,DIMENSION(2)::gridready=(/.FALSE.,.FALSE./)
     SAVE gridready
+    INTEGER::dmode=0
+    REAL(KIND(1d0))::dscale=1d0
+    SAVE dmode,dscale
     INTEGER::igrid
     IF(.NOT.print_banner)THEN
        WRITE(*,*)"==============================================================="
@@ -1002,6 +1048,13 @@ CONTAINS
        force_pnohad1=.FALSE.
     ELSE
        force_pnohad1=FORCEPNOHAD1
+    ENDIF
+    IF(alpha_running4photon.AND.(dmode.NE.photon_scale_mode.OR.dscale.NE.photon_scale))THEN
+       ! running alpha: the normalisation alpha(0)/alpha(mu2) follows the scale rule, a new grid
+       init=0
+       gridready=.FALSE.
+       dmode=photon_scale_mode
+       dscale=photon_scale
     ENDIF
     IF(ffe_supported())THEN
        PhotonPhotonDeltaB_pp=ffe_api(1,x1,x2,2,force_pnohad1,GENERATE_DELTAB_GRID)
@@ -1928,7 +1981,7 @@ CONTAINS
     RETURN
   END FUNCTION PhotonPhotonFlux_pA_hardsphere_fxn
 
-  FUNCTION PhotonPhotonFlux_pA_WoodsSaxon(x1,x2,FORCEPNOHAD1)
+  RECURSIVE FUNCTION PhotonPhotonFlux_pA_WoodsSaxon(x1,x2,FORCEPNOHAD1)
     IMPLICIT NONE
     include 'run90.inc'
     REAL(KIND(1d0))::PhotonPhotonFlux_pA_WoodsSaxon
@@ -1958,8 +2011,10 @@ CONTAINS
     REAL(KIND(1d0)),DIMENSION(1)::XI,YI,ZI
     REAL(KIND(1d0))::pnohadval
     LOGICAL::force_pnohad1
-    INTEGER::gstate=0,gsel
-    SAVE gstate
+    INTEGER::gstate=0,gsel,gmode=0
+    REAL(KIND(1d0))::gscale=1d0
+    LOGICAL::gct=.TRUE.
+    SAVE gstate,gmode,gscale,gct
     REAL(KIND(1d0)),PARAMETER::ZUNSET=-HUGE(1d0) ! (M15) a node of the grid not computed yet
     LOGICAL::lazy
     IF(.NOT.print_banner)THEN
@@ -1989,12 +2044,28 @@ CONTAINS
        PhotonPhotonFlux_pA_WoodsSaxon=0d0
        RETURN
     ENDIF
-    IF(gstate.NE.photon_final_state)THEN
-       ! a new grid for another final state
+    ! (2026-11-30) photon_scale_mode 3 with the grid (states 1-3): the (x1, x2, mu) grid, from the two-dimensional
+    ! grids at fixed mu of this function (slices, psg_flux3); each call below works on the grid of the slot psg_sel
+    force_pnohad1=.FALSE.
+    IF(PRESENT(FORCEPNOHAD1))force_pnohad1=FORCEPNOHAD1
+    IF(photon_scale_mode.EQ.3.AND.psg_sel.EQ.0.AND.GENERATE_PhotonPhotonFlux_GRID.AND..NOT.force_pnohad1&
+         .AND..NOT.ffe_supported())THEN
+       PhotonPhotonFlux_pA_WoodsSaxon=psg_flux3(2,x1,x2)
+       RETURN
+    ENDIF
+    CALL psg_swap(2,init,xmin,MX,MY,MX_save,MY_save,gstate,gmode,gscale,gct,XD_1D,YD_1D,ZD,ZD_save)
+    IF(gstate.NE.photon_final_state.OR.((photon_final_state.NE.0.OR.alpha_running4photon).AND.&
+         (gmode.NE.photon_scale_mode.OR.gscale.NE.photon_scale)).OR.&
+         (photon_final_state.NE.0.AND.(gct.NEQV.inel_MSbar_counterterm)))THEN
+       ! a new grid for another final state or (if the grid depends on mu) another scale rule, or (states 1-3) the
+       ! MSbar counterterm of the inelastic photon switched
        init=0
        MX_save=0
        MY_save=0
        gstate=photon_final_state
+       gmode=photon_scale_mode
+       gscale=photon_scale
+       gct=inel_MSbar_counterterm
     ENDIF
     IF(.NOT.PRESENT(FORCEPNOHAD1))THEN
        force_pnohad1=.FALSE.
@@ -2579,6 +2650,9 @@ CONTAINS
     LOGICAL::force_pnohad1
     LOGICAL,DIMENSION(2)::gridready=(/.FALSE.,.FALSE./)
     SAVE gridready
+    INTEGER::dmode=0
+    REAL(KIND(1d0))::dscale=1d0
+    SAVE dmode,dscale
     INTEGER::igrid
     IF(.NOT.print_banner)THEN
        WRITE(*,*)"==============================================================="
@@ -2611,6 +2685,13 @@ CONTAINS
        force_pnohad1=.FALSE.
     ELSE
        force_pnohad1=FORCEPNOHAD1
+    ENDIF
+    IF(alpha_running4photon.AND.(dmode.NE.photon_scale_mode.OR.dscale.NE.photon_scale))THEN
+       ! running alpha: the normalisation alpha(0)/alpha(mu2) follows the scale rule, a new grid
+       init=0
+       gridready=.FALSE.
+       dmode=photon_scale_mode
+       dscale=photon_scale
     ENDIF
     IF(ffe_supported())THEN
        ! kernel-factorised engine (the correction beyond the proton dipole form factor
@@ -9005,13 +9086,40 @@ CONTAINS
   END FUNCTION e_pn
 
   FUNCTION photon_mu2(x1,x2)
-    ! the scale of the inelastic photons in pp: mu = W_gammagamma, mu2 = x1 x2 s (GeV^2)
+    ! the scale mu2 (GeV^2) of the photon-photon flux at (x1,x2): photon_scale_mu2 of W2 = x1 x2 s_NN
     IMPLICIT NONE
     include 'run90.inc'
     REAL(KIND(1d0))::photon_mu2
     REAL(KIND(1d0)),INTENT(IN)::x1,x2
-    photon_mu2=x1*x2*(4d0*e_pn(1)*e_pn(2))
+    photon_mu2=photon_scale_mu2(x1*x2*(4d0*e_pn(1)*e_pn(2)))
   END FUNCTION photon_mu2
+
+  FUNCTION photon_scale_mu2(W2)
+    ! mu2 (GeV^2) of the rule photon_scale_mode at W2 = W_gammagamma**2 (GeV^2)
+    IMPLICIT NONE
+    REAL(KIND(1d0))::photon_scale_mu2
+    REAL(KIND(1d0)),INTENT(IN)::W2
+    SELECT CASE(photon_scale_mode)
+    CASE(0)
+       photon_scale_mu2=W2
+    CASE(1,2)
+       IF(.NOT.(photon_scale.GT.0d0))THEN
+          WRITE(*,*)"ERROR: photon_scale must be positive with photon_scale_mode = ",photon_scale_mode
+          STOP
+       ENDIF
+       photon_scale_mu2=photon_scale**2*MERGE(W2,1d0,photon_scale_mode.EQ.1)
+    CASE(3)
+       IF(.NOT.(photon_scale.GT.0d0))THEN
+          WRITE(*,*)"ERROR: photon_scale must be positive with photon_scale_mode = ",photon_scale_mode
+          STOP
+       ENDIF
+       photon_scale_mu2=photon_scale**2
+    CASE DEFAULT
+       WRITE(*,*)"ERROR: photon_scale_mode must be 0 (mu = W), 1 (mu = photon_scale*W), 2 (mu = photon_scale GeV) or ",&
+            "3 (mu = photon_scale GeV, set at every call; (x1,x2,mu) grids)"
+       STOP
+    END SELECT
+  END FUNCTION photon_scale_mu2
 
   SUBROUTINE set_photon_scale(x1,x2)
     ! the scale mu2_photon of the photon-photon flux at (x1,x2) and, with alpha_running4photon, the normalisation
@@ -9022,6 +9130,124 @@ CONTAINS
     mu2_photon=photon_mu2(x1,x2)
     ael_photon=alpha_norm_mu(mu2_photon)
   END SUBROUTINE set_photon_scale
+
+  RECURSIVE FUNCTION psg_flux3(ic,x1,x2)
+    ! photon_scale_mode 3 with the grid (2026-11-30): the photon-photon flux (ic 1 pp, 2 pA Woods-Saxon) at
+    ! mu = photon_scale from the two-dimensional grids at fixed mu (slices) on the PSG_NI nodes log10 mu2 = k/PSG_NPD
+    ! around it, Lagrange in log10 mu2: a grid in (x1, x2, mu)
+    IMPLICIT NONE
+    REAL(KIND(1d0))::psg_flux3
+    INTEGER,INTENT(IN)::ic
+    REAL(KIND(1d0)),INTENT(IN)::x1,x2
+    REAL(KIND(1d0))::mus,t,w
+    REAL(KIND(1d0)),DIMENSION(PSG_NI)::v
+    INTEGER::j,m,k0
+    mus=photon_scale
+    IF(.NOT.(mus.GT.0d0))THEN
+       WRITE(*,*)"ERROR: photon_scale must be positive with photon_scale_mode = 3"
+       STOP
+    ENDIF
+    t=2d0*DLOG10(mus)*DBLE(PSG_NPD)
+    k0=FLOOR(t)-PSG_NI/2+1
+    DO j=1,PSG_NI
+       psg_sel=psg_slot(ic,k0+j-1)
+       photon_scale=psg_mu(k0+j-1)
+       IF(ic.EQ.1)THEN
+          v(j)=PhotonPhotonFlux_pp(x1,x2)
+       ELSE
+          v(j)=PhotonPhotonFlux_pA_WoodsSaxon(x1,x2)
+       ENDIF
+    ENDDO
+    photon_scale=mus
+    psg_sel=0
+    psg_flux3=0d0
+    DO j=1,PSG_NI
+       w=1d0
+       DO m=1,PSG_NI
+          IF(m.NE.j)w=w*(t-DBLE(k0+m-1))/DBLE(j-m)
+       ENDDO
+       psg_flux3=psg_flux3+w*v(j)
+    ENDDO
+  END FUNCTION psg_flux3
+
+  FUNCTION psg_mu(k)
+    ! the scale mu (GeV) of the slice node k: log10 mu2 = k/PSG_NPD
+    IMPLICIT NONE
+    REAL(KIND(1d0))::psg_mu
+    INTEGER,INTENT(IN)::k
+    psg_mu=10d0**(DBLE(k)/DBLE(2*PSG_NPD))
+  END FUNCTION psg_mu
+
+  FUNCTION psg_slot(ic,k)
+    ! the slot of the slice node k of collision ic (a new one, the oldest reused, if k has none)
+    IMPLICIT NONE
+    INTEGER::psg_slot
+    INTEGER,INTENT(IN)::ic,k
+    INTEGER::i
+    DO i=1,PSG_NSL
+       IF(psg_st(i,ic)%key.EQ.k)THEN
+          psg_slot=i
+          RETURN
+       ENDIF
+    ENDDO
+    psg_next(ic)=MOD(psg_next(ic),PSG_NSL)+1
+    i=psg_next(ic)
+    IF(psg_cur(ic).EQ.i)psg_cur(ic)=-1 ! the grid in use is that of the old node: dropped at the next swap
+    IF(ALLOCATED(psg_st(i,ic)%XD_1D))DEALLOCATE(psg_st(i,ic)%XD_1D)
+    IF(ALLOCATED(psg_st(i,ic)%YD_1D))DEALLOCATE(psg_st(i,ic)%YD_1D)
+    IF(ALLOCATED(psg_st(i,ic)%ZD))DEALLOCATE(psg_st(i,ic)%ZD)
+    IF(ALLOCATED(psg_st(i,ic)%ZD_save))DEALLOCATE(psg_st(i,ic)%ZD_save)
+    psg_st(i,ic)%init=0; psg_st(i,ic)%MX=0; psg_st(i,ic)%MY=0; psg_st(i,ic)%MX_save=0; psg_st(i,ic)%MY_save=0
+    psg_st(i,ic)%gstate=-1; psg_st(i,ic)%gmode=0; psg_st(i,ic)%xmin=1d-8; psg_st(i,ic)%gscale=1d0
+    psg_st(i,ic)%gct=.TRUE.
+    psg_st(i,ic)%key=k
+    psg_slot=i
+  END FUNCTION psg_slot
+
+  SUBROUTINE psg_swap(ic,init,xmin,MX,MY,MX_save,MY_save,gstate,gmode,gscale,gct,XD_1D,YD_1D,ZD,ZD_save)
+    ! the grid of the slot psg_sel into the variables of the grid function of collision ic, its current grid back to its
+    ! slot (MOVE_ALLOC: no copy)
+    IMPLICIT NONE
+    INTEGER,INTENT(IN)::ic
+    INTEGER,INTENT(INOUT)::init,MX,MY,MX_save,MY_save,gstate,gmode
+    REAL(KIND(1d0)),INTENT(INOUT)::xmin,gscale
+    LOGICAL,INTENT(INOUT)::gct
+    REAL(KIND(1d0)),DIMENSION(:),ALLOCATABLE,INTENT(INOUT)::XD_1D,YD_1D
+    REAL(KIND(1d0)),DIMENSION(:,:),ALLOCATABLE,INTENT(INOUT)::ZD,ZD_save
+    INTEGER::c
+    IF(psg_sel.EQ.psg_cur(ic))RETURN
+    c=psg_cur(ic)
+    IF(c.GE.0)THEN
+       psg_st(c,ic)%init=init; psg_st(c,ic)%xmin=xmin; psg_st(c,ic)%MX=MX; psg_st(c,ic)%MY=MY
+       psg_st(c,ic)%MX_save=MX_save; psg_st(c,ic)%MY_save=MY_save; psg_st(c,ic)%gstate=gstate
+       psg_st(c,ic)%gmode=gmode; psg_st(c,ic)%gscale=gscale; psg_st(c,ic)%gct=gct
+       CALL mv1(XD_1D,psg_st(c,ic)%XD_1D); CALL mv1(YD_1D,psg_st(c,ic)%YD_1D)
+       CALL mv2(ZD,psg_st(c,ic)%ZD); CALL mv2(ZD_save,psg_st(c,ic)%ZD_save)
+    ELSE
+       IF(ALLOCATED(XD_1D))DEALLOCATE(XD_1D)
+       IF(ALLOCATED(YD_1D))DEALLOCATE(YD_1D)
+       IF(ALLOCATED(ZD))DEALLOCATE(ZD)
+       IF(ALLOCATED(ZD_save))DEALLOCATE(ZD_save)
+    ENDIF
+    c=psg_sel
+    init=psg_st(c,ic)%init; xmin=psg_st(c,ic)%xmin; MX=psg_st(c,ic)%MX; MY=psg_st(c,ic)%MY
+    MX_save=psg_st(c,ic)%MX_save; MY_save=psg_st(c,ic)%MY_save; gstate=psg_st(c,ic)%gstate
+    gmode=psg_st(c,ic)%gmode; gscale=psg_st(c,ic)%gscale; gct=psg_st(c,ic)%gct
+    CALL mv1(psg_st(c,ic)%XD_1D,XD_1D); CALL mv1(psg_st(c,ic)%YD_1D,YD_1D)
+    CALL mv2(psg_st(c,ic)%ZD,ZD); CALL mv2(psg_st(c,ic)%ZD_save,ZD_save)
+    psg_cur(ic)=c
+  CONTAINS
+    SUBROUTINE mv1(a,b)
+      REAL(KIND(1d0)),DIMENSION(:),ALLOCATABLE,INTENT(INOUT)::a,b
+      IF(ALLOCATED(b))DEALLOCATE(b)
+      IF(ALLOCATED(a))CALL MOVE_ALLOC(a,b)
+    END SUBROUTINE mv1
+    SUBROUTINE mv2(a,b)
+      REAL(KIND(1d0)),DIMENSION(:,:),ALLOCATABLE,INTENT(INOUT)::a,b
+      IF(ALLOCATED(b))DEALLOCATE(b)
+      IF(ALLOCATED(a))CALL MOVE_ALLOC(a,b)
+    END SUBROUTINE mv2
+  END SUBROUTINE psg_swap
 
   FUNCTION final_state_nob(el1,el2,x1,x2,np)
     ! d2N/dx1dx2 with P_NOHAD=1 for photon_final_state, from the elastic dN/dx el1, el2 and the inelastic ones at
@@ -11565,8 +11791,8 @@ CONTAINS
     S=MATMUL(T,TRANSPOSE(ffe_W(:,1:ffe_vg(2)%n,2)))
     pref=twopi*ffe_alpha**2*ffe_bm(1)%znum**2*ffe_bm(2)%znum**2
     IF(.NOT.ALLOCATED(ffe_ZL))ALLOCATE(ffe_ZL(ffe_MX+1,ffe_MX+1,3))
-    IF(alpha_running4photon.AND.ffe_icoll.NE.3)THEN
-       ! ffe_anorm2 depends on x1 x2 only: the grid has log10 x on multiples of 1/80, so u_i + u_j = kk/80 repeats;
+    IF(alpha_running4photon.AND.ffe_icoll.NE.3.AND.photon_scale_mode.NE.3)THEN
+       ! ffe_anorm2 depends on x1 x2 only (rule 3: applied at each call, ffe_flux): the grid has log10 x on multiples of 1/80, so u_i + u_j = kk/80 repeats;
        ! the value is kept per kk (pairs with the same kk differ in x1 x2 by rounding only, ~1e-16)
        ALLOCATE(an(0:NINT(160d0*ffe_xg%v(ffe_MX+1))+1),xv(ffe_MX+1))
        an=-1d0
@@ -11739,6 +11965,11 @@ CONTAINS
     sig(21)=MERGE(1d0,0d0,FFE_Tag_Legacy)
     sig(22)=MERGE(1d0,0d0,USE_EXACT_ELASTIC4PHOTON) ! (0 for the defaults: their cache files are unchanged)
     sig(23)=MERGE(1d0,0d0,alpha_running4photon)
+    IF(alpha_running4photon.AND.photon_scale_mode.NE.0)THEN ! the scale rule (only with running alpha; 0 for mu = W)
+       sig(24)=DBLE(photon_scale_mode)
+       ! (2026-11-30) rule 3: the tables hold no alpha(mu) factor (applied at each call, ffe_flux), any photon_scale
+       IF(photon_scale_mode.NE.3)sig(25)=photon_scale
+    ENDIF
     IF(ffe_ready.AND.ALL(sig.EQ.ffe_sig))RETURN
     CALL CPU_TIME(tt0)
     t0=tt0
@@ -12459,10 +12690,13 @@ CONTAINS
              CALL ffe_build_tables()
              IF(.NOT.ffe_Kready(knd))CALL ffe_build_K(knd)
              ffe_flux=ffe_direct(knd,xa,xb)
+             RETURN ! (ffe_direct: with the factor alpha(0)/alpha(mu2) of the call)
           ENDIF
        ELSE
           ffe_flux=ffe_grid_val(knd,xa,xb)
        ENDIF
+       ! (2026-11-30) rule 3: the tables have no alpha(mu) factor, that of the mu of this call
+       IF(alpha_running4photon.AND.ffe_icoll.NE.3.AND.photon_scale_mode.EQ.3)ffe_flux=ffe_flux*ffe_anorm2(xa,xb)
     CASE(1)
        CALL ffe_build_tables()
        IF(.NOT.ffe_Kready(knd))THEN
@@ -12701,7 +12935,7 @@ CONTAINS
           xb=10d0**(-ffe_xg%v(j))
           DO i=1,FFE_NH
              xa=ffe_xh(i)
-             IF(alpha_running4photon.AND.ffe_icoll.NE.3)S(i,j)=S(i,j)*ffe_anorm2(xa,xb)
+             IF(alpha_running4photon.AND.ffe_icoll.NE.3.AND.photon_scale_mode.NE.3)S(i,j)=S(i,j)*ffe_anorm2(xa,xb)
              IF(S(i,j).GT.0d0)ffe_ZH(i,j,k,1)=DLOG(pref*S(i,j))
           ENDDO
        ENDDO
@@ -12715,7 +12949,7 @@ CONTAINS
           xb=ffe_xh(j)
           DO i=1,ffe_MX+1
              xa=10d0**(-ffe_xg%v(i))
-             IF(alpha_running4photon.AND.ffe_icoll.NE.3)S(i,j)=S(i,j)*ffe_anorm2(xa,xb)
+             IF(alpha_running4photon.AND.ffe_icoll.NE.3.AND.photon_scale_mode.NE.3)S(i,j)=S(i,j)*ffe_anorm2(xa,xb)
              IF(S(i,j).GT.0d0)ffe_ZH(j,i,k,2)=DLOG(pref*S(i,j))
           ENDDO
        ENDDO
@@ -12793,12 +13027,12 @@ CONTAINS
   END FUNCTION ffe_N_val
 
   FUNCTION ffe_anorm2(x1,x2)
-    ! running alpha (pp, pA): [alpha(0)/alpha(mu2)]^2, mu2 = x1 x2 s, the normalisation of the two photons of
+    ! running alpha (pp, pA): [alpha(0)/alpha(mu2)]^2, mu2 of photon_scale_mode at W2 = x1 x2 s, the normalisation of the two photons of
     ! set_photon_scale (each photon carries alpha(Q2)^2/alpha(mu2), the hard process alpha(mu2))
     IMPLICIT NONE
     REAL(KIND(1d0))::ffe_anorm2
     REAL(KIND(1d0)),INTENT(IN)::x1,x2
-    ffe_anorm2=alpha_norm_mu(x1*x2*4d0*ffe_bm(1)%ebeam*ffe_bm(2)%ebeam)**2
+    ffe_anorm2=alpha_norm_mu(photon_scale_mu2(x1*x2*4d0*ffe_bm(1)%ebeam*ffe_bm(2)%ebeam))**2
   END FUNCTION ffe_anorm2
 
   LOGICAL FUNCTION ffe_ourW()

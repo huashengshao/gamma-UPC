@@ -20,12 +20,39 @@ MODULE InelasticFlux
   USE structure_functions,ONLY:F2_FL_h,mpi,W2lo,W2hi,Q2_pdf,Q2_pdf_ramp,rho_W2,low_Q2_model,sf_check,sf_version,&
        sf_pdf_id,sf_xc,sf_Q2c
   USE bessel_integration,ONLY:bessel_integrate_finite,sort_unique
+  USE interpolation,ONLY:spline,ispline
   IMPLICIT NONE
   PRIVATE
   PUBLIC::PhotonNumberDensity_inelastic_proton,PhotonFlux_proton_inelastic_nob
   PUBLIC::xfxQ2_PDFinel_mx,GE_GM_h,coll_row ! at fixed mx (and the form factors), all mu of one x: for checks
-  ! rho_model (Rho.py): 0 'delta' (no t dependence), 1 'gaussian', 2 'regge_shrink', 3 'dfjk' (default)
-  INTEGER,PUBLIC::rho_model=3
+  ! rho_model (Rho.py): 0 'delta' (no t dependence), 1 'gaussian', 2 'regge_shrink' (default), 3 'dfjk'
+  INTEGER,PUBLIC::rho_model=2
+  ! MSbar counterterm of LUXqed (arXiv:1607.04266 eq. 6), on by default: the inelastic photon with the k_T < mu cut
+  ! becomes the MSbar photon of LUXqed at mu,
+  !   x f_ct(x,mu2) = - alpha(mu2)/(2 pi) x^2 int_x^1 dxi F2(xi,mu2)/xi^3   (F2_FL_h at Q2 = mu2; the elastic F2 at
+  !   Q2 = mu2 >= ~1 GeV^2 is negligible, <= 4e-8 of the elastic photon at mu = 5 GeV, and left out).
+  ! It is added to the collinear flux (PhotonFlux_proton_inelastic_nob) and to the momentum-space transforms
+  ! (inel_rhohat: the final states 1-3 of PhotonPhotonFlux, pp and pA), there with the transverse profile of the
+  ! emitting partons: rho(x_B = xi, Delta^2) in the continuum (W^2 step at Q2 = mu2, as the mx nodes), 1 in the
+  ! resonances and for rho = delta. Not in the b-space density (PhotonNumberDensity_inelastic_proton: with rho = delta
+  ! a delta function at b = 0): the legacy b-space final states (pp_final_state_qspace = .FALSE.) give all of it to the
+  ! P part. Not defined without a cut (mu2 = HUGE: no counterterm). Tables: ct_* below.
+  LOGICAL,PUBLIC::inel_MSbar_counterterm=.TRUE.
+  ! counterterm tables: the moments M_j(x) = x^2 int_x^1 dxi F2(xi,mu2)/xi^3 w_j(xi), w = (1, s, s B, ..., s B^5),
+  ! s = W_step at W^2 = mu2 (1-xi)/xi + mp^2, B = B_slope(xi), on the ends of panels uniform in v = ln(xi/(1-xi))
+  ! (CT_PPD per ln 10, from x = CT_XMIN to 1-x = CT_X1; Gauss-Legendre 8 each, cumulative from xi = 1), cubic splines
+  ! in v. mu2 >= CT_Q2LO: per node t_k = log10(mu2) (CT_NPD per decade, computed when first needed), Lagrange in t
+  ! on CT_LAG nodes (none below CT_Q2LO). mu2 < CT_Q2LO, near the joins of F2 (ramp to DGLAP 6-13.5 GeV^2, small-x
+  ! continuation below 8, the b threshold 17.5): a table at each mu2 asked for (the last CT_NEX kept)
+  INTEGER,PARAMETER::CT_NPD=16,CT_PPD=6,CT_LAG=6,CT_NM=7,CT_NEX=64
+  REAL(KIND(1d0)),PARAMETER::CT_TMIN=-2d0,CT_TMAX=10d0,CT_XMIN=1d-10,CT_X1=1d-7,CT_Q2LO=50d0
+  INTEGER,PARAMETER::CT_NT=NINT((CT_TMAX-CT_TMIN)*CT_NPD)+1
+  INTEGER,PARAMETER::CT_NE=NINT((DLOG((1d0-CT_X1)/CT_X1)-DLOG(CT_XMIN/(1d0-CT_XMIN)))/(DLOG(10d0)/CT_PPD))+1
+  REAL(KIND(1d0)),DIMENSION(:,:,:,:),ALLOCATABLE::ct_tab,ct_ex ! (CT_NE, 4: y b c d, CT_NM, CT_NT or CT_NEX)
+  LOGICAL,DIMENSION(CT_NT)::ct_done=.FALSE.
+  REAL(KIND(1d0)),DIMENSION(CT_NEX)::ct_exq=-1d0 ! mu2 of the exact tables
+  INTEGER::ct_key=-1,ct_inext=0
+  REAL(KIND(1d0)),DIMENSION(CT_NE)::ct_u ! v of the panel ends (ascending)
   ! number of collinear k_T integrals whose |K15-G7| exceeded rtol_inel*int|integrand| (the Python recomputes them
   ! with quad)
   INTEGER,PUBLIC::inel_quad_fallbacks=0
@@ -172,6 +199,7 @@ CONTAINS
     PhotonFlux_proton_inelastic_nob=0d0
     IF(x.GE.1d0)RETURN
     IF(.NOT.coll_grid(x,mu2,F(1)))CALL coll_row(x,1,(/mu2/),F)
+    IF(inel_MSbar_counterterm)F(1)=F(1)+ct_coll(x,mu2)
     PhotonFlux_proton_inelastic_nob=alpha/x*F(1)
   END FUNCTION PhotonFlux_proton_inelastic_nob
 
@@ -732,6 +760,208 @@ CONTAINS
     xB=Q2/(Q2+mx**2-mp2)
   END FUNCTION xB
 
+  ! ================================================================ MSbar counterterm (inel_MSbar_counterterm)
+  FUNCTION ct_coll(x,mu2)
+    ! x f_ct/alpha(0) of the counterterm at x and mu2 (GeV^2): - (alpha(mu2)/alpha(0))/(2 pi) M_0(x,mu2)
+    REAL(KIND(1d0))::ct_coll
+    REAL(KIND(1d0)),INTENT(IN)::x,mu2
+    REAL(KIND(1d0)),DIMENSION(CT_NM)::Mo
+    ct_coll=0d0
+    IF(.NOT.(mu2.LT.HUGE(1d0)).OR.x.GE.1d0.OR.x.LT.CT_XMIN)RETURN
+    CALL ct_moments(x,mu2,1,Mo)
+    ct_coll=-Mo(1)/(twopi*alpha_norm(mu2))
+  END FUNCTION ct_coll
+
+  SUBROUTINE ct_rhohat(x,nq,Dv,nmu,mu2v,R)
+    ! adds the transform of the counterterm to R(iq,m), Delta = Dv(iq) = q (1-x): - (alpha(mu2)/alpha(0))/(2 pi) times
+    ! M_0 (rho = delta), else (M_0 - M_s) + M_s sum_i w_i exp(-B_i Delta^2) with the Gauss quadrature (w_i, B_i) of the
+    ! slope distribution weighted with s (moments M_s B^k, k <= 5: three points; two or one if it has fewer)
+    REAL(KIND(1d0)),INTENT(IN)::x
+    INTEGER,INTENT(IN)::nq,nmu
+    REAL(KIND(1d0)),DIMENSION(nq),INTENT(IN)::Dv
+    REAL(KIND(1d0)),DIMENSION(nmu),INTENT(IN)::mu2v
+    REAL(KIND(1d0)),DIMENSION(nq,nmu),INTENT(INOUT)::R
+    REAL(KIND(1d0)),DIMENSION(CT_NM)::Mo
+    REAL(KIND(1d0)),DIMENSION(3)::Bn,wn
+    REAL(KIND(1d0))::pre,m0
+    INTEGER::m,np,i
+    IF(x.GE.1d0.OR.x.LT.CT_XMIN)RETURN
+    DO m=1,nmu
+       IF(.NOT.(mu2v(m).LT.HUGE(1d0)))CYCLE
+       pre=-1d0/(twopi*alpha_norm(mu2v(m)))
+       IF(rho_model.EQ.0)THEN
+          CALL ct_moments(x,mu2v(m),1,Mo)
+          R(:,m)=R(:,m)+pre*Mo(1)
+          CYCLE
+       ENDIF
+       CALL ct_moments(x,mu2v(m),CT_NM,Mo)
+       m0=Mo(2)
+       IF(m0.LE.0d0)THEN
+          R(:,m)=R(:,m)+pre*Mo(1)
+          CYCLE
+       ENDIF
+       CALL gauss_from_moments(Mo(3:7)/m0,np,Bn,wn)
+       DO i=1,nq
+          R(i,m)=R(i,m)+pre*((Mo(1)-m0)+m0*SUM(wn(1:np)*DEXP(-Bn(1:np)*Dv(i)**2)))
+       ENDDO
+    ENDDO
+  END SUBROUTINE ct_rhohat
+
+  SUBROUTINE gauss_from_moments(mm,np,Bn,wn)
+    ! Gauss quadrature of a positive measure of unit mass from its moments mm(k) = <B^k>, k = 1..5: three nodes (the
+    ! roots of the monic cubic orthogonal to 1, B, B^2) and weights; two (moments up to B^3) or one if the measure has
+    ! fewer points (vanishing determinants) or a cubic root falls outside
+    REAL(KIND(1d0)),DIMENSION(5),INTENT(IN)::mm
+    INTEGER,INTENT(OUT)::np
+    REAL(KIND(1d0)),DIMENSION(3),INTENT(OUT)::Bn,wn
+    REAL(KIND(1d0))::m1,m2,m3,m4,m5,var,a,b,c,det,p,q,r,th,dsc,v1,v2,v3
+    REAL(KIND(1d0)),DIMENSION(3,3)::H
+    INTEGER::k
+    m1=mm(1); m2=mm(2); m3=mm(3); m4=mm(4); m5=mm(5)
+    np=1; Bn=m1; wn=0d0; wn(1)=1d0
+    var=m2-m1**2
+    IF(var.LE.1d-10*m1**2)RETURN
+    ! three points: a, b, c from m3 + a m2 + b m1 + c = 0, m4 + a m3 + b m2 + c m1 = 0, m5 + a m4 + b m3 + c m2 = 0
+    H=RESHAPE((/m2,m3,m4,m1,m2,m3,1d0,m1,m2/),(/3,3/))
+    det=H(1,1)*(H(2,2)*H(3,3)-H(2,3)*H(3,2))-H(1,2)*(H(2,1)*H(3,3)-H(2,3)*H(3,1))+H(1,3)*(H(2,1)*H(3,2)-H(2,2)*H(3,1))
+    IF(ABS(det).GT.1d-12*var**3)THEN
+       a=-(m3*(H(2,2)*H(3,3)-H(2,3)*H(3,2))-H(1,2)*(m4*H(3,3)-H(2,3)*m5)+H(1,3)*(m4*H(3,2)-H(2,2)*m5))/det
+       b=-(H(1,1)*(m4*H(3,3)-H(2,3)*m5)-m3*(H(2,1)*H(3,3)-H(2,3)*H(3,1))+H(1,3)*(H(2,1)*m5-m4*H(3,1)))/det
+       c=-(H(1,1)*(H(2,2)*m5-m4*H(3,2))-H(1,2)*(H(2,1)*m5-m4*H(3,1))+m3*(H(2,1)*H(3,2)-H(2,2)*H(3,1)))/det
+       p=b-a**2/3d0; q=2d0*a**3/27d0-a*b/3d0+c
+       IF(p.LT.0d0)THEN
+          r=DSQRT(-p/3d0)
+          th=DACOS(MIN(1d0,MAX(-1d0,1.5d0*q/(p*r))))/3d0
+          DO k=1,3
+             Bn(k)=2d0*r*DCOS(th-2d0*pi*(k-1)/3d0)-a/3d0
+          ENDDO
+          ! weights: sum w = 1, sum w B = m1, sum w B^2 = m2 (Vandermonde)
+          v1=(Bn(2)-Bn(1))*(Bn(3)-Bn(1)); v2=(Bn(1)-Bn(2))*(Bn(3)-Bn(2)); v3=(Bn(1)-Bn(3))*(Bn(2)-Bn(3))
+          IF(MIN(ABS(v1),ABS(v2),ABS(v3)).GT.1d-12*var)THEN
+             wn(1)=(m2-m1*(Bn(2)+Bn(3))+Bn(2)*Bn(3))/v1
+             wn(2)=(m2-m1*(Bn(1)+Bn(3))+Bn(1)*Bn(3))/v2
+             wn(3)=(m2-m1*(Bn(1)+Bn(2))+Bn(1)*Bn(2))/v3
+             IF(ALL(wn.GE.0d0).AND.ALL(Bn.GE.-1d-12))THEN
+                np=3; RETURN
+             ENDIF
+          ENDIF
+       ENDIF
+    ENDIF
+    ! two points: B^2 + a B + b orthogonal to 1 and B
+    a=(m1*m2-m3)/var; b=-m2-a*m1
+    dsc=MAX(a**2-4d0*b,0d0)
+    Bn(1)=0.5d0*(-a-DSQRT(dsc)); Bn(2)=0.5d0*(-a+DSQRT(dsc))
+    IF(Bn(2)-Bn(1).LE.1d-12*ABS(Bn(2)))THEN
+       np=1; Bn(1)=m1; wn=0d0; wn(1)=1d0; RETURN
+    ENDIF
+    np=2; wn(2)=(m1-Bn(1))/(Bn(2)-Bn(1)); wn(1)=1d0-wn(2); wn(3)=0d0
+  END SUBROUTINE gauss_from_moments
+
+  SUBROUTINE ct_moments(x,mu2,nm,Mo)
+    ! the first nm moments M_j(x,mu2) (see ct_tab): splines in v = ln(x/(1-x)); mu2 >= CT_Q2LO Lagrange in
+    ! t = log10(mu2) on the nodes (all >= CT_Q2LO), below an exact table at mu2
+    REAL(KIND(1d0)),INTENT(IN)::x,mu2
+    INTEGER,INTENT(IN)::nm
+    REAL(KIND(1d0)),DIMENSION(CT_NM),INTENT(OUT)::Mo
+    REAL(KIND(1d0))::t,u,l,mr
+    INTEGER::k0,k,j,i,klo
+    Mo=0d0
+    IF(x.LT.CT_XMIN.OR.1d0-x.LT.CT_X1)RETURN
+    CALL ct_check()
+    u=DLOG(x/(1d0-x))
+    IF(mu2.LT.CT_Q2LO)THEN
+       ! the table at mu2 rounded to 1e-11 in log10 (a relative 2.3e-11): the same mu2 reached through different
+       ! arithmetic (last bits) shares one table, independent of the order of the calls (exact equality refilled the
+       ! same scale ~24 times in the first W of state 3)
+       mr=10d0**(ANINT(LOG10(mu2)*1d11)/1d11)
+       k=0
+       DO i=1,CT_NEX
+          IF(ct_exq(i).EQ.mr)k=i
+       ENDDO
+       IF(k.EQ.0)THEN
+          ct_inext=MOD(ct_inext,CT_NEX)+1; k=ct_inext
+          CALL ct_fill(mr,ct_ex(:,:,:,k)); ct_exq(k)=mr
+       ENDIF
+       DO j=1,nm
+          Mo(j)=ispline(u,ct_u,ct_ex(:,1,j,k),ct_ex(:,2,j,k),ct_ex(:,3,j,k),ct_ex(:,4,j,k),CT_NE)
+       ENDDO
+       RETURN
+    ENDIF
+    t=LOG10(mu2)
+    klo=CEILING((LOG10(CT_Q2LO)-CT_TMIN)*CT_NPD-1d-9)+1 ! the first node >= CT_Q2LO
+    k0=FLOOR((t-CT_TMIN)*CT_NPD)+1-CT_LAG/2+1 ! the CT_LAG nodes around t
+    k0=MIN(MAX(k0,klo),CT_NT-CT_LAG+1)
+    DO k=k0,k0+CT_LAG-1
+       IF(.NOT.ct_done(k))THEN
+          CALL ct_fill(10d0**ct_t(k),ct_tab(:,:,:,k)); ct_done(k)=.TRUE.
+       ENDIF
+       l=1d0
+       DO i=k0,k0+CT_LAG-1
+          IF(i.NE.k)l=l*(t-ct_t(i))/(ct_t(k)-ct_t(i))
+       ENDDO
+       DO j=1,nm
+          Mo(j)=Mo(j)+l*ispline(u,ct_u,ct_tab(:,1,j,k),ct_tab(:,2,j,k),ct_tab(:,3,j,k),ct_tab(:,4,j,k),CT_NE)
+       ENDDO
+    ENDDO
+  END SUBROUTINE ct_moments
+
+  FUNCTION ct_t(k)
+    REAL(KIND(1d0))::ct_t
+    INTEGER,INTENT(IN)::k
+    ct_t=CT_TMIN+DBLE(k-1)/CT_NPD
+  END FUNCTION ct_t
+
+  SUBROUTINE ct_check()
+    ! the tables are emptied when the structure functions or rho change
+    INTEGER::key
+    INTEGER::i
+    CALL inel_init()
+    key=low_Q2_model+10*rho_model+1000*tab_version
+    IF(key.EQ.ct_key.AND.ALLOCATED(ct_tab))RETURN
+    ct_key=key
+    IF(.NOT.ALLOCATED(ct_tab))ALLOCATE(ct_tab(CT_NE,4,CT_NM,CT_NT),ct_ex(CT_NE,4,CT_NM,CT_NEX))
+    ct_done=.FALSE.; ct_exq=-1d0; ct_inext=0
+    DO i=1,CT_NE
+       ct_u(i)=DLOG(CT_XMIN/(1d0-CT_XMIN))+(DLOG((1d0-CT_X1)/CT_X1)-DLOG(CT_XMIN/(1d0-CT_XMIN)))*DBLE(i-1)/(CT_NE-1)
+    ENDDO
+  END SUBROUTINE ct_check
+
+  SUBROUTINE ct_fill(mu2,T)
+    ! the moments at the panel ends at mu2: cumulative from xi = 1 (the end 1-xi = CT_X1: the rest, <= CT_X1^2, left
+    ! out), Gauss-Legendre 3 per panel in v (dxi/xi^3 = (1-xi)/xi^2 dv; 8 points gave the same accuracy against the
+    ! direct integrals, 9.3e-5 of the counterterm, at 2.7 times the cost), then the splines
+    REAL(KIND(1d0)),INTENT(IN)::mu2
+    REAL(KIND(1d0)),DIMENSION(CT_NE,4,CT_NM),INTENT(OUT)::T
+    REAL(KIND(1d0))::a,c,h,v,xi,F2,FL,g,sw,B,W2,xa
+    REAL(KIND(1d0)),DIMENSION(CT_NM)::acc
+    REAL(KIND(1d0)),DIMENSION(3),PARAMETER::t3=(/-0.774596669241483377036d0,0d0,0.774596669241483377036d0/)
+    REAL(KIND(1d0)),DIMENSION(3),PARAMETER::w3=(/5d0/9d0,8d0/9d0,5d0/9d0/)
+    INTEGER::i,j,n
+    acc=0d0
+    T(CT_NE,1,:)=0d0
+    DO i=CT_NE-1,1,-1
+       a=ct_u(i); c=ct_u(i+1); h=0.5d0*(c-a)
+       DO j=1,3
+          v=0.5d0*(a+c)+h*t3(j); xi=1d0/(1d0+DEXP(-v))
+          CALL F2_FL_h(xi,mu2,F2,FL)
+          g=h*w3(j)*F2*(1d0-xi)/xi**2
+          sw=0d0; B=0d0
+          IF(rho_model.NE.0)THEN
+             W2=mu2*(1d0-xi)/xi+mp2
+             sw=W_step(DSQRT(W2)); B=B_slope(xi)
+          ENDIF
+          acc=acc+g*(/1d0,sw,sw*B,sw*B**2,sw*B**3,sw*B**4,sw*B**5/)
+       ENDDO
+       xa=1d0/(1d0+DEXP(-a))
+       DO n=1,CT_NM
+          T(i,1,n)=xa**2*acc(n)
+       ENDDO
+    ENDDO
+    DO n=1,CT_NM
+       CALL spline(ct_u,T(:,1,n),T(:,2,n),T(:,3,n),T(:,4,n),CT_NE)
+    ENDDO
+  END SUBROUTINE ct_fill
+
   ! ================================================================ fast rows (the b-space density)
   FUNCTION fast_density(x,b,mu2)
     ! x f/alpha at (x, b, mu2) from the store, computed if missing
@@ -799,7 +1029,7 @@ CONTAINS
 
   INTEGER FUNCTION inel_rhohat_key() ! (M11) the settings inel_rhohat depends on (as the rows)
     IMPLICIT NONE
-    inel_rhohat_key=fast_key()
+    inel_rhohat_key=fast_key()+100000*MERGE(1,0,inel_MSbar_counterterm)
   END FUNCTION inel_rhohat_key
 
   FUNCTION fast_key() ! the settings the rows depend on
@@ -2066,6 +2296,7 @@ CONTAINS
        DEALLOCATE(Ph,Ph2,Phs,e,G)
        IF(ALLOCATED(G2))DEALLOCATE(e2,G2)
     ENDDO
+    IF(inel_MSbar_counterterm)CALL ct_rhohat(x,nq,Dv,nmu,mu2v,R)
   END SUBROUTINE inel_rhohat
 
 
@@ -2103,7 +2334,9 @@ CONTAINS
        RETURN
     ENDIF
     CALL inel_init()
-    hi=(/RHAT_VERSION,rho_model,low_Q2_model,MERGE(1,0,alpha_running4photon),sf_pdf_id,nq,tab_version/)
+    ! (the counterterm: version + 100, so the files made without it stay valid)
+    hi=(/RHAT_VERSION+MERGE(200,0,inel_MSbar_counterterm),rho_model,low_Q2_model,MERGE(1,0,alpha_running4photon),&
+         sf_pdf_id,nq,tab_version/)
     hr=(/sf_xc,MIN(sf_Q2c,1d300),x/)
     fname=TRIM(inel_cache_dir)//'/gammaUPC_rhat_'//cache_hash(hi,hr,qv,(/0d0/))//'.bin'
     locked=.FALSE.
