@@ -25,6 +25,7 @@ MODULE InelasticFlux
   PRIVATE
   PUBLIC::PhotonNumberDensity_inelastic_proton,PhotonFlux_proton_inelastic_nob
   PUBLIC::xfxQ2_PDFinel_mx,GE_GM_h,coll_row ! at fixed mx (and the form factors), all mu of one x: for checks
+  PUBLIC::inel_coll_nob_row ! (2026-12-02) PhotonFlux_proton_inelastic_nob at all mu of one x (direct, one call)
   ! rho_model (Rho.py): 0 'delta' (no t dependence), 1 'gaussian', 2 'regge_shrink' (default), 3 'dfjk'
   INTEGER,PUBLIC::rho_model=2
   ! MSbar counterterm of LUXqed (arXiv:1607.04266 eq. 6), on by default: the inelastic photon with the k_T < mu cut
@@ -72,7 +73,7 @@ MODULE InelasticFlux
   REAL(KIND(1d0)),PARAMETER::rhohat_kf=3d0 ! cuts kc < rhohat_kf D by rho_phat_mu (coarse outer panels)
   ! disk cache of the rows (fast_row_compute): directory ('' (default): off; photonpdfsquare.f sets lib/). One file
   ! per computed block of a row, named by a hash of the settings (rho_model, low_Q2_model, alpha_running4photon,
-  ! sf_pdf_id and its continuation thresholds, CACHE_VERSION), x and the b and mu2 lists; read back only if all of
+  ! sf_pdf_id and its continuation thresholds, CACHE_VERSION, A2_mu), x and the b and mu2 lists; read back only if all of
   ! them agree exactly, written through a temporary file and a rename (safe for parallel jobs sharing the folder).
   ! inel_cache_hits, inel_cache_writes: blocks read from and written to the cache in this run
   CHARACTER(LEN=512),PUBLIC::inel_cache_dir='' ! (M16) off by default as FFE_Grid_Cache; MadGraph: lib/
@@ -82,8 +83,9 @@ MODULE InelasticFlux
   REAL(KIND(1d0)),PARAMETER::pi=3.14159265358979323846264338328d0,twopi=2d0*pi
   REAL(KIND(1d0)),PARAMETER::mp=mproton,mp2=mp**2
   ! k_T range and mx nodes (Inelastic.py): upper limit Q2 = Q2_fac (mx^2 + Q2 at kT = 0); nodes dropped when
-  ! A b~ > Ab_max (rho = delta rows) or A^2 > A2_mu mu2
-  REAL(KIND(1d0)),PARAMETER::Q2_fac=1d3,rtol_inel=1d-2,Ab_max=50d0,A2_mu=1d3
+  ! A b~ > Ab_max (rho = delta rows) or A^2 > A2_mu mu2 (A2_mu = 1e5, 2026-12-02; the Python has 1e3: steps in x 4 times
+  ! smaller, dL/dW of states 1-3 +4e-5 to +4e-4 pp, up to +1.5e-3 p+Pb)
+  REAL(KIND(1d0)),PARAMETER::Q2_fac=1d3,rtol_inel=1d-2,Ab_max=50d0,A2_mu=1d5
   REAL(KIND(1d0)),PARAMETER::lnQ2_min=-25d0,lnQ2_max=25d0
   INTEGER,PARAMETER::NLQ=369 ! ln Q2 nodes of the tables (smooth models): 40 + 99 + 230
   INTEGER,PARAMETER::n_res=8,n_cont=6
@@ -202,6 +204,29 @@ CONTAINS
     IF(inel_MSbar_counterterm)F(1)=F(1)+ct_coll(x,mu2)
     PhotonFlux_proton_inelastic_nob=alpha/x*F(1)
   END FUNCTION PhotonFlux_proton_inelastic_nob
+
+  SUBROUTINE inel_coll_nob_row(x,nmu,mu2v,Fo)
+    ! (2026-12-02) PhotonFlux_proton_inelastic_nob at x for all mu2v, from one coll_row (direct, not the grid cps)
+    IMPLICIT NONE
+    REAL(KIND(1d0)),INTENT(IN)::x
+    INTEGER,INTENT(IN)::nmu
+    REAL(KIND(1d0)),DIMENSION(nmu),INTENT(IN)::mu2v
+    REAL(KIND(1d0)),DIMENSION(nmu),INTENT(OUT)::Fo
+    REAL(KIND(1d0)),DIMENSION(nmu)::F
+    REAL(KIND(1d0))::alpha
+    INTEGER::m
+    alpha=alphaem_elasticphoton
+    IF(alpha.LT.0d0)alpha=MERGE(aqedup,0.0072992701d0,aqedup.GT.0d0)
+    Fo=0d0
+    IF(x.GE.1d0.OR.nmu.LE.0)RETURN
+    CALL coll_row(x,nmu,mu2v,F)
+    IF(inel_MSbar_counterterm)THEN
+       DO m=1,nmu
+          F(m)=F(m)+ct_coll(x,mu2v(m))
+       ENDDO
+    ENDIF
+    Fo=alpha/x*F
+  END SUBROUTINE inel_coll_nob_row
 
   FUNCTION coll_grid(x,mu2,F)
     ! x f/alpha (collinear) from the grid (cps); .FALSE. when not available (grids off, outside, zero values)
@@ -1618,13 +1643,13 @@ CONTAINS
     REAL(KIND(1d0)),DIMENSION(nmu),INTENT(IN)::mu2v
     REAL(KIND(1d0)),DIMENSION(nb,nmu),INTENT(OUT)::Nrow
     INTEGER,DIMENSION(7)::hi
-    REAL(KIND(1d0)),DIMENSION(3)::hr
+    REAL(KIND(1d0)),DIMENSION(4)::hr
     CHARACTER(LEN=600)::fname
     LOGICAL::cached
     cached=LEN_TRIM(inel_cache_dir).GT.0
     IF(cached)THEN
        hi=(/CACHE_VERSION,rho_model,low_Q2_model,MERGE(1,0,alpha_running4photon),sf_pdf_id,nb,nmu/)
-       hr=(/sf_xc,MIN(sf_Q2c,1d300),x/)
+       hr=(/sf_xc,MIN(sf_Q2c,1d300),x,A2_mu/) ! (2026-12-02) A2_mu in the key
        fname=TRIM(inel_cache_dir)//'/gammaUPC_inel_'//cache_hash(hi,hr,bv,mu2v)//'.bin'
        IF(cache_read(fname,hi,hr,nb,bv,nmu,mu2v,Nrow))THEN
           !$OMP ATOMIC
@@ -1667,13 +1692,13 @@ CONTAINS
     CHARACTER(LEN=*),INTENT(IN)::fname
     INTEGER,INTENT(IN)::nb,nmu
     INTEGER,DIMENSION(7),INTENT(IN)::hi
-    REAL(KIND(1d0)),DIMENSION(3),INTENT(IN)::hr
+    REAL(KIND(1d0)),DIMENSION(4),INTENT(IN)::hr
     REAL(KIND(1d0)),DIMENSION(nb),INTENT(IN)::bv
     REAL(KIND(1d0)),DIMENSION(nmu),INTENT(IN)::mu2v
     REAL(KIND(1d0)),DIMENSION(nb,nmu),INTENT(OUT)::Nrow
     CHARACTER(LEN=8)::magic
     INTEGER,DIMENSION(7)::fi
-    REAL(KIND(1d0)),DIMENSION(3)::fr
+    REAL(KIND(1d0)),DIMENSION(4)::fr
     REAL(KIND(1d0)),DIMENSION(nb)::fb
     REAL(KIND(1d0)),DIMENSION(nmu)::fm
     INTEGER::u,ios,endmark
@@ -1697,7 +1722,7 @@ CONTAINS
     CHARACTER(LEN=*),INTENT(IN)::fname
     INTEGER,INTENT(IN)::nb,nmu
     INTEGER,DIMENSION(7),INTENT(IN)::hi
-    REAL(KIND(1d0)),DIMENSION(3),INTENT(IN)::hr
+    REAL(KIND(1d0)),DIMENSION(4),INTENT(IN)::hr
     REAL(KIND(1d0)),DIMENSION(nb),INTENT(IN)::bv
     REAL(KIND(1d0)),DIMENSION(nmu),INTENT(IN)::mu2v
     REAL(KIND(1d0)),DIMENSION(nb,nmu),INTENT(IN)::Nrow
@@ -2045,7 +2070,7 @@ CONTAINS
              no=no+1; o(no)=ks
              DO js=1,NS
                 tsn(js)=0.5d0*ks*(1d0-DCOS((2*js-1)*pi/(2*NS)))
-                CALL inner_phi_cc(tsn(js),D,hi0,0,kc(1:0),e,np,G,PhiS(:,js),Pd(:,1:0))
+                CALL inner_phi_cc(tsn(js),D,hi0,0,kc(1:0),e,np,G,PhiS(:,js),Pd(:,1:0),SHORT2=.TRUE.)
              ENDDO
           ENDIF
        ENDIF
@@ -2086,7 +2111,7 @@ CONTAINS
                 ENDDO
                 Phi=MATMUL(PhiS,lw)
              ELSE
-                CALL inner_phi_cc(k1,D,hi0,nc,kcc(1:nc),e,np,G,Phi,Phic(:,1:nc))
+                CALL inner_phi_cc(k1,D,hi0,nc,kcc(1:nc),e,np,G,Phi,Phic(:,1:nc),SHORT2=.TRUE.)
              ENDIF
              DO ipr=1,npr
                 Rs(pp(ipr),qq(ipr))=Rs(pp(ipr),qq(ipr))+w1*f1(pp(ipr))*Phi(qq(ipr))
@@ -2304,7 +2329,8 @@ CONTAINS
     ! (M16) inel_rhohat through the disk cache of inel_cache_dir ('' disables it): one file per x and q node set,
     ! gammaUPC_rhat_<hash>.bin, holding every scale computed so far (by any process); the scales not in the file are
     ! computed and the merged file written through a temporary file and a rename (a concurrent write may drop
-    ! scales, which are then computed again: never a wrong value). The values read are those written (bit for bit).
+    ! scales, which are then computed again: never a wrong value). The values read are those written (bit for bit);
+    ! (2026-12-01) scales equal within 1d-13 (relative) are the same scale (products of the grid nodes in another order)
     ! A job computing a file holds <file>.lock (stale after LOCK_STALE s): another job waits for it and reads the
     ! file, or, with busy present, returns busy = .TRUE. at once (R undefined) to compute other rows first
     IMPLICIT NONE
@@ -2318,7 +2344,7 @@ CONTAINS
     LOGICAL::locked
     INTEGER,PARAMETER::RHAT_VERSION=1,ENDMARK=20261125
     INTEGER,DIMENSION(7)::hi,fi
-    REAL(KIND(1d0)),DIMENSION(3)::hr,fr
+    REAL(KIND(1d0)),DIMENSION(4)::hr,fr
     REAL(KIND(1d0)),DIMENSION(:),ALLOCATABLE::fm,am,fq
     REAL(KIND(1d0)),DIMENSION(:,:),ALLOCATABLE::Rf,Ra,Rn
     REAL(KIND(1d0)),DIMENSION(nmu)::mm
@@ -2337,7 +2363,7 @@ CONTAINS
     ! (the counterterm: version + 100, so the files made without it stay valid)
     hi=(/RHAT_VERSION+MERGE(200,0,inel_MSbar_counterterm),rho_model,low_Q2_model,MERGE(1,0,alpha_running4photon),&
          sf_pdf_id,nq,tab_version/)
-    hr=(/sf_xc,MIN(sf_Q2c,1d300),x/)
+    hr=(/sf_xc,MIN(sf_Q2c,1d300),x,A2_mu/) ! (2026-12-02) A2_mu in the key
     fname=TRIM(inel_cache_dir)//'/gammaUPC_rhat_'//cache_hash(hi,hr,qv,(/0d0/))//'.bin'
     locked=.FALSE.
     DO ! (read; if scales are missing: lock, or wait for the job holding the lock and read again)
@@ -2361,7 +2387,7 @@ CONTAINS
     got=.FALSE.
     DO i=1,nmu
        DO j=nf,1,-1
-          IF(fm(j).EQ.mu2v(i))THEN
+          IF(near(fm(j),mu2v(i)))THEN
              R(:,i)=Rf(:,j); got(i)=.TRUE.; EXIT
           ENDIF
        ENDDO
@@ -2385,7 +2411,7 @@ CONTAINS
     n=0 ! the missing scales, each once
     DO i=1,nmu
        IF(got(i))CYCLE
-       IF(ANY(mm(1:n).EQ.mu2v(i)))CYCLE
+       IF(ANY(ABS(mm(1:n)-mu2v(i)).LE.1d-13*mu2v(i)))CYCLE
        n=n+1; mm(n)=mu2v(i)
     ENDDO
     ALLOCATE(Rn(nq,n))
@@ -2393,7 +2419,7 @@ CONTAINS
     DO i=1,nmu
        IF(got(i))CYCLE
        DO j=1,n
-          IF(mm(j).EQ.mu2v(i))THEN
+          IF(near(mm(j),mu2v(i)))THEN
              R(:,i)=Rn(:,j); EXIT
           ENDIF
        ENDDO
@@ -2422,6 +2448,11 @@ CONTAINS
        !$OMP END CRITICAL(inel_cache_warning)
     ENDIF
     CALL lock_release(fname)
+  CONTAINS
+    LOGICAL FUNCTION near(a,c)
+      REAL(KIND(1d0)),INTENT(IN)::a,c
+      near=ABS(a-c).LE.1d-13*MAX(ABS(a),ABS(c))
+    END FUNCTION near
   END SUBROUTINE inel_rhohat_cached
 
   LOGICAL FUNCTION lock_take(fname,stale)
@@ -2532,7 +2563,8 @@ CONTAINS
     CHARACTER(LEN=600)::vec_cache_file
     CHARACTER(LEN=*),INTENT(IN)::tag
     REAL(KIND(1d0)),DIMENSION(:),INTENT(IN)::key
-    vec_cache_file=TRIM(inel_cache_dir)//'/gammaUPC_'//TRIM(tag)//'_'//cache_hash((/0/),key,(/0d0/),(/0d0/))//'.bin'
+    ! (2026-12-02) A2_mu in the name: the coll and fsc rows depend on it (the others are recomputed once)
+    vec_cache_file=TRIM(inel_cache_dir)//'/gammaUPC_'//TRIM(tag)//'_'//cache_hash((/0/),key,(/A2_mu/),(/0d0/))//'.bin'
   END FUNCTION vec_cache_file
 
   SUBROUTINE nucleus_rhohat_cached(x,RR,w,aa,nq,qv,R)

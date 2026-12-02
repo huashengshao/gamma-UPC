@@ -5,7 +5,7 @@ MODULE PhotonPhotonFlux
   USE interpolation
   USE InelasticFlux,ONLY:PhotonNumberDensity_inelastic_proton,PhotonFlux_proton_inelastic_nob,inel_fast_prepare_rows,&
        inel_rhohat,inel_rhohat_cached,elastic_rhohat,inel_rhohat_key,nucleus_rhohat,nucleus_rhohat_cached,&
-       elastic_rhohat_cached,vec_cache_get,vec_cache_put,inel_MSbar_counterterm
+       elastic_rhohat_cached,vec_cache_get,vec_cache_put,inel_MSbar_counterterm,inel_coll_nob_row
   IMPLICIT NONE
   PRIVATE
   PUBLIC::alphaem_elasticphoton,alpha_running4photon,GENERATE_PROTON_FLUX_GRID
@@ -27,14 +27,50 @@ MODULE PhotonPhotonFlux
   ! Rules 0-2 depend on x1 x2 only: the photon-photon grids are two-dimensional (x1, x2), valid for the rule, and the
   ! grids that depend on mu are rebuilt when the rule changes. Rule 3 (2026-11-30): the grids of states 1-3 are
   ! three-dimensional (x1, x2, mu): two-dimensional grids at fixed mu (slices, filled lazily as the others) on the nodes
-  ! log10 mu2 = k/PSG_NPD, Lagrange in log10 mu2 over PSG_NI slices around mu (psg_flux3); state 0 (FFE) and the
+  ! log10 mu2 = k/PSG_NPD, quadratic in log10 mu2 over the nearest node and its neighbours, one slice on a node
+  ! (psg_flux3; 2026-12-01, before: 8 nodes per decade, 4-point Lagrange); the inelastic transforms of an x for every node from that of the slice
+  ! (rounded down to PSG_BLK) to photon_scale_grid_max in one call (qs_in_add, qa_in_add); state 0 (FFE) and the
   ! normalisation alpha(0)/alpha(mu2) of the elastic photons at the mu of each call. Without the grid
   ! (GENERATE_PhotonPhotonFlux_GRID = .FALSE.) rules 2 and 3 are the same.
   INTEGER,PUBLIC::photon_scale_mode=0
+  ! (2026-12-02) FS engine for pp states 1-3 (momentum space, ChFF exact elastic): the transforms of the inelastic photon at
+  ! the grid's x nodes on the lattice of mu2 (fs_mu2k: FS_NPDL nodes per decade below FS_MU2B, FS_NPD above; rows
+  ! extended on demand, disk cache), the flux on a grid in
+  ! w = -log10(x/(1-x)) from FS_WTOP (1-x = 1e-5) (spacing FS_H0 up to w = 0, FS_H1 up to w = 2, FS_H2 beyond) filled
+  ! lazily, 8x8 Lagrange of
+  ! ln F (the flux falls as a power of x and of 1-x: ln F near linear at both ends); rules 0-2: one grid
+  ! (transforms 6-point Lagrange in log10 mu2), rule 3: slices on the lattice nodes, quadratic in log10 mu2
+  LOGICAL,PUBLIC::pp_final_state_fs=.TRUE.
+  INTEGER,PARAMETER,PRIVATE::FS_NPD=16,FS_NPDL=16,FS_PM=6,FS_PX=8,FS_MAXG=160,FS_BLK=8
+  REAL(KIND(1d0)),PARAMETER,PRIVATE::FS_MU2B=1d2 ! (2026-12-02) FS_NPDL below mu = 10 GeV, FS_NPD above (now the same)
+  REAL(KIND(1d0)),PARAMETER,PRIVATE::FS_H0=1d0/20d0 ! x > 1/2 (the rows there are cheap)
+  REAL(KIND(1d0)),PARAMETER,PRIVATE::FS_H1=1d0/40d0,FS_H2=1d0/10d0,FS_UMIN8=8d0,FS_UNSET=-HUGE(1d0),FS_WTOP=-5d0
+  REAL(KIND(1d0)),PARAMETER,PRIVATE::FS_MU2MIN=1d0 ! the lowest lattice scale (mu = 1 GeV): stencils shifted above it
+  TYPE,PRIVATE::fs_row_t
+     INTEGER::k1=0,k2=-1 ! lattice nodes held
+     REAL(KIND(1d0)),DIMENSION(:,:),ALLOCATABLE::J ! (QS_NQ, k1:k2) the transforms on the q nodes
+     REAL(KIND(1d0)),DIMENSION(:),ALLOCATABLE::C ! (k1:k2) the collinear inelastic flux (PhotonFlux_proton_inelastic_nob)
+  END TYPE fs_row_t
+  TYPE,PRIVATE::fs_grid_t
+     INTEGER::key=HUGE(1) ! 0: the rule grid; else the lattice node + 1000000 of a slice
+     REAL(KIND(1d0)),DIMENSION(:,:),ALLOCATABLE::Z
+  END TYPE fs_grid_t
+  INTEGER,PRIVATE,SAVE::fs_n=0,fs_ng=0,fs_next=0,fs_klo=HUGE(1),fs_khi=-HUGE(1)
+  REAL(KIND(1d0)),PRIVATE,SAVE::fs_umax=-1d0,fs_alpha=-1d0,fs_s=-1d0
+  REAL(KIND(1d0)),DIMENSION(12),PRIVATE,SAVE::fs_sig=0d0
+  REAL(KIND(1d0)),DIMENSION(:),ALLOCATABLE,PRIVATE,SAVE::fs_u,fs_x,fs_el1,fs_el2
+  REAL(KIND(1d0)),DIMENSION(:,:),ALLOCATABLE,PRIVATE,SAVE::fs_E
+  TYPE(fs_row_t),DIMENSION(:),ALLOCATABLE,PRIVATE,SAVE::fs_rows
+  TYPE(fs_grid_t),DIMENSION(FS_MAXG),PRIVATE,SAVE::fs_grids
+  ! (2026-12-01) rules 0, 1 with the grid, states 1-3: below this scale (GeV) the flux comes from the (x1, x2, mu) grid of
+  ! rule 3 (faster there, and right where the two-dimensional grid's stencil reaches scales below 1 GeV); 0: never
+  REAL(KIND(1d0)),PUBLIC::photon_scale_3d_below=5d0
   REAL(KIND(1d0)),PUBLIC::photon_scale=1d0
   ! photon_scale_mode 3: the slices of the (x1, x2, mu) grids, per collision (1 pp, 2 pA Woods-Saxon); slot 0 holds the
   ! two-dimensional grid of the other rules; PSG_NSL slices at most (the oldest reused)
-  INTEGER,PARAMETER,PRIVATE::PSG_NPD=8,PSG_NI=4,PSG_NSL=96
+  INTEGER,PARAMETER,PRIVATE::PSG_NPD=16,PSG_NSL=160,PSG_BLK=4
+  ! (2026-12-01) the highest scale (GeV) whose transforms are computed with those of a slice (one call per x)
+  REAL(KIND(1d0)),PUBLIC::photon_scale_grid_max=1d4
   TYPE,PRIVATE::psg_slice_t
      INTEGER::key=HUGE(1),init=0,MX=0,MY=0,MX_save=0,MY_save=0,gstate=0,gmode=0
      REAL(KIND(1d0))::xmin=1d-8,gscale=1d0
@@ -67,7 +103,7 @@ MODULE PhotonPhotonFlux
   LOGICAL,PUBLIC::pp_grid_lazy=.TRUE.
   ! (M16) the grids of states 1-3: 40 and 20 nodes per decade for x > 0.1 and 0.01 < x < 0.1 (.FALSE.: 10, as v2.0)
   LOGICAL,PUBLIC::pp_grid_fine=.TRUE.
-  INTEGER,PARAMETER,PRIVATE::QS_NQ=78,QS_NC1=12,QS_NC2=12,QS_NC=QS_NC1+QS_NC2,QS_MAXE=4096,QS_MAXI=16384
+  INTEGER,PARAMETER,PRIVATE::QS_NQ=78,QS_NC1=12,QS_NC2=12,QS_NC=QS_NC1+QS_NC2,QS_MAXE=4096,QS_MAXI=65536
   REAL(KIND(1d0)),PARAMETER,PRIVATE::QS_LO=-13.815510557964274d0,QS_HI=0.47000362924573558d0 ! ln 1e-6, ln 1.6
   REAL(KIND(1d0)),PARAMETER,PRIVATE::QS_QM=0.05d0 ! the inelastic transforms: Chebyshev in ln q below, in q above
   REAL(KIND(1d0)),DIMENSION(QS_NQ),PRIVATE,SAVE::qs_q,qs_w ! nodes; weights q^2 dln q (1-P)^/(2 pi)
@@ -75,6 +111,13 @@ MODULE PhotonPhotonFlux
   REAL(KIND(1d0)),DIMENSION(QS_NQ,QS_NC),PRIVATE,SAVE::qs_ci ! interpolation matrix
   REAL(KIND(1d0)),PRIVATE,SAVE::qs_b0=-1d0
   INTEGER,PRIVATE,SAVE::qs_ne=0,qs_ni=0,qs_ekey=-1,qs_ikey=-1
+  ! (2026-12-01) index of the inelastic stores (pp qs_, pA qa_): the distinct x (rows) and per row a chain of its entries
+  INTEGER,PARAMETER,PRIVATE::QS_MAXR=4096
+  INTEGER,PRIVATE,SAVE::qs_nrow=0,qs_lrow=0,qa_nrow=0,qa_lrow=0
+  REAL(KIND(1d0)),DIMENSION(QS_MAXR),PRIVATE,SAVE::qs_rx,qa_rx
+  INTEGER,DIMENSION(QS_MAXR),PRIVATE,SAVE::qs_head,qa_head
+  INTEGER,DIMENSION(QS_MAXI),PRIVATE,SAVE::qs_nxt
+  INTEGER,DIMENSION(:),ALLOCATABLE,PRIVATE,SAVE::qa_nxt
   REAL(KIND(1d0)),DIMENSION(QS_MAXE),PRIVATE,SAVE::qs_ex
   REAL(KIND(1d0)),DIMENSION(QS_NQ,QS_MAXE),PRIVATE,SAVE::qs_er
   REAL(KIND(1d0)),DIMENSION(QS_MAXI),PRIVATE,SAVE::qs_ix,qs_imu2
@@ -89,7 +132,7 @@ MODULE PhotonPhotonFlux
   ! q = 0 (node qa_nq+1, weight 0: the collinear fluxes, int d^2b N), and of the inelastic transforms per x, mu2
   REAL(KIND(1d0)),PARAMETER,PRIVATE::QA_Q1R=0.5d0,QA_DQR=1d0
   INTEGER,PARAMETER,PRIVATE::QA_NG=6,QA_NC1=24,QA_NC2=24,QA_NC=QA_NC1+QA_NC2
-  INTEGER,PARAMETER,PRIVATE::QA_MAXE=2048,QA_MAXN=2048,QA_MAXI=16384
+  INTEGER,PARAMETER,PRIVATE::QA_MAXE=2048,QA_MAXN=2048,QA_MAXI=65536
   INTEGER,PRIVATE,SAVE::qa_nq=0,qa_ne=0,qa_nn=0,qa_ekey=-1,qa_ni=0,qa_ikey=-1
   REAL(KIND(1d0)),DIMENSION(QA_NC),PRIVATE,SAVE::qa_qc
   REAL(KIND(1d0)),DIMENSION(:),ALLOCATABLE,PRIVATE,SAVE::qa_ix,qa_imu2
@@ -382,6 +425,8 @@ CONTAINS
 
   RECURSIVE FUNCTION PhotonPhotonFlux_pp(x1,x2,FORCEPNOHAD1)
     IMPLICIT NONE
+    REAL(KIND(1d0))::mu2h,scaleh ! (2026-12-01) the hybrid of rules 0, 1 below photon_scale_3d_below
+    INTEGER::modeh
     REAL(KIND(1d0))::PhotonPhotonFlux_pp
     REAL(KIND(1d0)),INTENT(IN)::x1,x2
     LOGICAL,INTENT(IN),OPTIONAL::FORCEPNOHAD1 ! If true, it only evaluates with PNOHAD=1
@@ -446,10 +491,29 @@ CONTAINS
     ! grids at fixed mu of this function (slices, psg_flux3); each call below works on the grid of the slot psg_sel
     force_pnohad1=.FALSE.
     IF(PRESENT(FORCEPNOHAD1))force_pnohad1=FORCEPNOHAD1
+    ! (2026-12-02) states 1-3 of pp with the grid in momentum space: the FS engine (fs_flux, every scale rule)
+    IF(pp_final_state_fs.AND.photon_final_state.GE.1.AND.photon_final_state.LE.3.AND.psg_sel.EQ.0&
+         .AND.GENERATE_PhotonPhotonFlux_GRID.AND..NOT.force_pnohad1.AND.qspace_ok())THEN
+       PhotonPhotonFlux_pp=fs_flux(x1,x2)
+       RETURN
+    ENDIF
     IF(photon_scale_mode.EQ.3.AND.psg_sel.EQ.0.AND.GENERATE_PhotonPhotonFlux_GRID.AND..NOT.force_pnohad1&
          .AND..NOT.ffe_supported())THEN
        PhotonPhotonFlux_pp=psg_flux3(1,x1,x2)
        RETURN
+    ENDIF
+    ! (2026-12-01) rules 0, 1 (mu = c W) below mu = photon_scale_3d_below: from the (x1, x2, mu) grid of rule 3 at mu = c W;
+    ! the two-dimensional grid there needs scales below mu in its stencil (slow, and below about 1 GeV wrong)
+    IF(photon_scale_mode.LE.1.AND.psg_sel.EQ.0.AND.GENERATE_PhotonPhotonFlux_GRID.AND..NOT.force_pnohad1&
+         .AND..NOT.ffe_supported().AND.photon_final_state.NE.0.AND.photon_scale_3d_below.GT.0d0)THEN
+       mu2h=photon_scale_mu2(x1*x2*(4d0*e_pn(1)*e_pn(2)))
+       IF(mu2h.LT.photon_scale_3d_below**2*(1d0-1d-9))THEN ! (a scale at the threshold, up to rounding: the 2D grid)
+          modeh=photon_scale_mode; scaleh=photon_scale
+          photon_scale_mode=3; photon_scale=DSQRT(mu2h)
+          PhotonPhotonFlux_pp=psg_flux3(1,x1,x2)
+          photon_scale_mode=modeh; photon_scale=scaleh
+          RETURN
+       ENDIF
     ENDIF
     CALL psg_swap(1,init,xmin,MX,MY,MX_save,MY_save,gstate,gmode,gscale,gct,XD_1D,YD_1D,ZD,ZD_save)
     IF(gstate.NE.photon_final_state.OR.((photon_final_state.NE.0.OR.alpha_running4photon).AND.&
@@ -1983,6 +2047,8 @@ CONTAINS
 
   RECURSIVE FUNCTION PhotonPhotonFlux_pA_WoodsSaxon(x1,x2,FORCEPNOHAD1)
     IMPLICIT NONE
+    REAL(KIND(1d0))::mu2h,scaleh ! (2026-12-01) the hybrid of rules 0, 1 below photon_scale_3d_below
+    INTEGER::modeh
     include 'run90.inc'
     REAL(KIND(1d0))::PhotonPhotonFlux_pA_WoodsSaxon
     REAL(KIND(1d0)),INTENT(IN)::x1,x2
@@ -2052,6 +2118,19 @@ CONTAINS
          .AND..NOT.ffe_supported())THEN
        PhotonPhotonFlux_pA_WoodsSaxon=psg_flux3(2,x1,x2)
        RETURN
+    ENDIF
+    ! (2026-12-01) rules 0, 1 (mu = c W) below mu = photon_scale_3d_below: from the (x1, x2, mu) grid of rule 3 at mu = c W;
+    ! the two-dimensional grid there needs scales below mu in its stencil (slow, and below about 1 GeV wrong)
+    IF(photon_scale_mode.LE.1.AND.psg_sel.EQ.0.AND.GENERATE_PhotonPhotonFlux_GRID.AND..NOT.force_pnohad1&
+         .AND..NOT.ffe_supported().AND.photon_final_state.NE.0.AND.photon_scale_3d_below.GT.0d0)THEN
+       mu2h=photon_scale_mu2(x1*x2*(4d0*e_pn(1)*e_pn(2)))
+       IF(mu2h.LT.photon_scale_3d_below**2*(1d0-1d-9))THEN ! (a scale at the threshold, up to rounding: the 2D grid)
+          modeh=photon_scale_mode; scaleh=photon_scale
+          photon_scale_mode=3; photon_scale=DSQRT(mu2h)
+          PhotonPhotonFlux_pA_WoodsSaxon=psg_flux3(2,x1,x2)
+          photon_scale_mode=modeh; photon_scale=scaleh
+          RETURN
+       ENDIF
     ENDIF
     CALL psg_swap(2,init,xmin,MX,MY,MX_save,MY_save,gstate,gmode,gscale,gct,XD_1D,YD_1D,ZD,ZD_save)
     IF(gstate.NE.photon_final_state.OR.((photon_final_state.NE.0.OR.alpha_running4photon).AND.&
@@ -9132,42 +9211,43 @@ CONTAINS
   END SUBROUTINE set_photon_scale
 
   RECURSIVE FUNCTION psg_flux3(ic,x1,x2)
-    ! photon_scale_mode 3 with the grid (2026-11-30): the photon-photon flux (ic 1 pp, 2 pA Woods-Saxon) at
-    ! mu = photon_scale from the two-dimensional grids at fixed mu (slices) on the PSG_NI nodes log10 mu2 = k/PSG_NPD
-    ! around it, Lagrange in log10 mu2: a grid in (x1, x2, mu)
+    ! photon_scale_mode 3 with the grid: the photon-photon flux (ic 1 pp, 2 pA Woods-Saxon) at mu = photon_scale from
+    ! the two-dimensional grids at fixed mu (slices) on the nodes log10 mu2 = k/PSG_NPD: quadratic in log10 mu2 over the
+    ! nearest node and its two neighbours, the slice alone when mu is on a node (2026-12-01; before: 4-point Lagrange,
+    ! 8 nodes per decade)
     IMPLICIT NONE
     REAL(KIND(1d0))::psg_flux3
     INTEGER,INTENT(IN)::ic
     REAL(KIND(1d0)),INTENT(IN)::x1,x2
-    REAL(KIND(1d0))::mus,t,w
-    REAL(KIND(1d0)),DIMENSION(PSG_NI)::v
-    INTEGER::j,m,k0
+    REAL(KIND(1d0))::mus,t,u,v
+    REAL(KIND(1d0)),DIMENSION(3)::w
+    INTEGER::j,kn
     mus=photon_scale
     IF(.NOT.(mus.GT.0d0))THEN
        WRITE(*,*)"ERROR: photon_scale must be positive with photon_scale_mode = 3"
        STOP
     ENDIF
     t=2d0*DLOG10(mus)*DBLE(PSG_NPD)
-    k0=FLOOR(t)-PSG_NI/2+1
-    DO j=1,PSG_NI
-       psg_sel=psg_slot(ic,k0+j-1)
-       photon_scale=psg_mu(k0+j-1)
+    kn=NINT(t); u=t-kn ! |u| <= 1/2
+    IF(ABS(u).LT.1d-12)THEN
+       w=(/0d0,1d0,0d0/)
+    ELSE
+       w=(/0.5d0*u*(u-1d0),1d0-u*u,0.5d0*u*(u+1d0)/) ! nodes kn-1, kn, kn+1
+    ENDIF
+    psg_flux3=0d0
+    DO j=1,3
+       IF(w(j).EQ.0d0)CYCLE
+       psg_sel=psg_slot(ic,kn+j-2)
+       photon_scale=psg_mu(kn+j-2)
        IF(ic.EQ.1)THEN
-          v(j)=PhotonPhotonFlux_pp(x1,x2)
+          v=PhotonPhotonFlux_pp(x1,x2)
        ELSE
-          v(j)=PhotonPhotonFlux_pA_WoodsSaxon(x1,x2)
+          v=PhotonPhotonFlux_pA_WoodsSaxon(x1,x2)
        ENDIF
+       psg_flux3=psg_flux3+w(j)*v
     ENDDO
     photon_scale=mus
     psg_sel=0
-    psg_flux3=0d0
-    DO j=1,PSG_NI
-       w=1d0
-       DO m=1,PSG_NI
-          IF(m.NE.j)w=w*(t-DBLE(k0+m-1))/DBLE(j-m)
-       ENDDO
-       psg_flux3=psg_flux3+w*v(j)
-    ENDDO
   END FUNCTION psg_flux3
 
   FUNCTION psg_mu(k)
@@ -9394,7 +9474,7 @@ CONTAINS
     ENDIF
     k=inel_rhohat_key()
     IF(k.NE.qs_ikey)THEN
-       qs_ikey=k; qs_ni=0
+       qs_ikey=k; qs_ni=0; qs_nrow=0; qs_lrow=0
     ENDIF
   END SUBROUTINE qspace_keys
 
@@ -9424,16 +9504,65 @@ CONTAINS
   END FUNCTION qs_el
 
   INTEGER FUNCTION qs_in_find(x,mu2)
+    ! the store index of the inelastic transform at x, mu2 (0: missing); (2026-12-01) through the row index
     IMPLICIT NONE
     REAL(KIND(1d0)),INTENT(IN)::x,mu2
     INTEGER::i
     qs_in_find=0
-    DO i=qs_ni,1,-1
-       IF(qs_near(qs_ix(i),x).AND.qs_near(qs_imu2(i),mu2))THEN
+    i=qs_row(x,.FALSE.)
+    IF(i.EQ.0)RETURN
+    i=qs_head(i)
+    DO WHILE(i.GT.0)
+       IF(qs_near(qs_imu2(i),mu2))THEN
           qs_in_find=i; RETURN
        ENDIF
+       i=qs_nxt(i)
     ENDDO
   END FUNCTION qs_in_find
+
+  INTEGER FUNCTION qs_row(x,new)
+    ! (2026-12-01) the row of x in the index (0: none; new: created)
+    IMPLICIT NONE
+    REAL(KIND(1d0)),INTENT(IN)::x
+    LOGICAL,INTENT(IN)::new
+    INTEGER::r
+    qs_row=0
+    IF(qs_lrow.GT.0.AND.qs_lrow.LE.qs_nrow)THEN
+       IF(qs_near(qs_rx(qs_lrow),x))THEN
+          qs_row=qs_lrow; RETURN
+       ENDIF
+    ENDIF
+    DO r=1,qs_nrow
+       IF(qs_near(qs_rx(r),x))THEN
+          qs_row=r; qs_lrow=r; RETURN
+       ENDIF
+    ENDDO
+    IF(.NOT.new)RETURN
+    IF(qs_nrow.GE.QS_MAXR)THEN ! too many rows: start again
+       qs_ni=0; qs_nrow=0; qs_lrow=0
+       qs_row=0; RETURN
+    ENDIF
+    qs_nrow=qs_nrow+1; qs_rx(qs_nrow)=x; qs_head(qs_nrow)=0
+    qs_row=qs_nrow; qs_lrow=qs_nrow
+  END FUNCTION qs_row
+
+  SUBROUTINE qs_link(i)
+    ! (2026-12-01) entry i (just stored) into the chain of its row
+    IMPLICIT NONE
+    INTEGER,INTENT(IN)::i
+    INTEGER::r
+    r=qs_row(qs_ix(i),.TRUE.)
+    IF(r.EQ.0)THEN ! the store was emptied (too many rows): the entry alone
+       qs_ni=1
+       IF(i.NE.1)THEN
+          qs_ix(1)=qs_ix(i); qs_imu2(1)=qs_imu2(i); qs_ir(:,1)=qs_ir(:,i)
+       ENDIF
+       r=qs_row(qs_ix(1),.TRUE.)
+       qs_nxt(1)=0; qs_head(r)=1
+       RETURN
+    ENDIF
+    qs_nxt(i)=qs_head(r); qs_head(r)=i
+  END SUBROUTINE qs_link
 
   SUBROUTINE qs_in_add(x,nmu,mu2v,busy)
     ! (M11) the inelastic transforms at x and the scales mu2v that are not in the store
@@ -9442,7 +9571,9 @@ CONTAINS
     INTEGER,INTENT(IN)::nmu
     REAL(KIND(1d0)),DIMENSION(nmu),INTENT(IN)::mu2v
     LOGICAL,INTENT(OUT),OPTIONAL::busy ! (M16) the row is being computed by another job (disk cache lock)
-    REAL(KIND(1d0)),DIMENSION(nmu)::mm
+    REAL(KIND(1d0)),DIMENSION(nmu+PSG_NSL)::mm
+    REAL(KIND(1d0))::tk
+    INTEGER::kn,k1,k2
     REAL(KIND(1d0)),DIMENSION(:,:),ALLOCATABLE::R
     INTEGER::i,j,n
     LOGICAL::dup
@@ -9458,15 +9589,35 @@ CONTAINS
        n=n+1; mm(n)=mu2v(i)
     ENDDO
     IF(n.EQ.0)RETURN
+    ! (2026-12-01) photon_scale_mode 3, a slice being filled (one scale, a node k of log10 mu2 = k/PSG_NPD): also every
+    ! node from k rounded down to PSG_BLK up to photon_scale_grid_max (fixed starts: the same batches whatever the order
+    ! of the calls). A transform costs per x (about 0.4 s), each further scale above a few GeV some ms: the slices of
+    ! the higher scales then need no new transform; the costly low scales only when asked for
+    IF(photon_scale_mode.EQ.3.AND.psg_sel.GT.0.AND.n.EQ.1)THEN
+       tk=DLOG10(mm(1))*DBLE(PSG_NPD)
+       kn=NINT(tk)
+       IF(ABS(tk-kn).LT.1d-9)THEN
+          k1=PSG_BLK*FLOOR(DBLE(kn)/DBLE(PSG_BLK))
+          k2=MAX(kn,MIN(k1+PSG_NSL-1,CEILING(2d0*DBLE(PSG_NPD)*DLOG10(photon_scale_grid_max))+1))
+          DO j=k1,k2
+             IF(j.EQ.kn)CYCLE
+             IF(qs_in_find(x,psg_mu(j)**2).GT.0)CYCLE
+             n=n+1; mm(n)=psg_mu(j)**2
+          ENDDO
+       ENDIF
+    ENDIF
     ALLOCATE(R(QS_NC,n))
     CALL inel_rhohat_cached(x,QS_NC,qs_qc,n,mm(1:n),R,busy)
     IF(PRESENT(busy))THEN
        IF(busy)RETURN
     ENDIF
-    IF(qs_ni+n.GT.QS_MAXI)qs_ni=0 ! full: start again
+    IF(qs_ni+n.GT.QS_MAXI)THEN ! full: start again
+       qs_ni=0; qs_nrow=0; qs_lrow=0
+    ENDIF
     DO i=1,n
        qs_ni=qs_ni+1
        qs_ix(qs_ni)=x; qs_imu2(qs_ni)=mm(i); qs_ir(:,qs_ni)=R(:,i)
+       CALL qs_link(qs_ni)
     ENDDO
     DEALLOCATE(R)
   END SUBROUTINE qs_in_add
@@ -9618,7 +9769,7 @@ CONTAINS
     ALLOCATE(qa_q(qa_nq+1),qa_w(qa_nq+1),qa_ci(qa_nq+1,QA_NC),qa_er(qa_nq+1,QA_MAXE),qa_nr(qa_nq+1,QA_MAXN),&
          qa_ex(QA_MAXE),qa_nx(QA_MAXN))
     IF(.NOT.ALLOCATED(qa_ir))THEN
-       ALLOCATE(qa_ix(QA_MAXI),qa_imu2(QA_MAXI),qa_ir(QA_NC,QA_MAXI))
+       ALLOCATE(qa_ix(QA_MAXI),qa_imu2(QA_MAXI),qa_ir(QA_NC,QA_MAXI),qa_nxt(QA_MAXI))
        CALL qs_cheb_nodes(QA_NC1,QA_NC2,qa_qc)
     ENDIF
     qa_q(qa_nq+1)=0d0; qa_w(qa_nq+1)=0d0; qa_ci(qa_nq+1,:)=0d0
@@ -9725,22 +9876,70 @@ CONTAINS
     ENDIF
     k=inel_rhohat_key()
     IF(k.NE.qa_ikey)THEN
-       qa_ikey=k; qa_ni=0
+       qa_ikey=k; qa_ni=0; qa_nrow=0; qa_lrow=0
     ENDIF
   END SUBROUTINE pA_qspace_keys
 
   INTEGER FUNCTION qa_in_find(x,mu2)
-    ! (M15) the store index of the inelastic transform of pA at x, mu2 (0: missing)
+    ! the store index of the inelastic transform at x, mu2 (0: missing); (2026-12-01) through the row index
     IMPLICIT NONE
     REAL(KIND(1d0)),INTENT(IN)::x,mu2
     INTEGER::i
     qa_in_find=0
-    DO i=qa_ni,1,-1
-       IF(qs_near(qa_ix(i),x).AND.qs_near(qa_imu2(i),mu2))THEN
+    i=qa_row(x,.FALSE.)
+    IF(i.EQ.0)RETURN
+    i=qa_head(i)
+    DO WHILE(i.GT.0)
+       IF(qs_near(qa_imu2(i),mu2))THEN
           qa_in_find=i; RETURN
        ENDIF
+       i=qa_nxt(i)
     ENDDO
   END FUNCTION qa_in_find
+
+  INTEGER FUNCTION qa_row(x,new)
+    ! (2026-12-01) the row of x in the index (0: none; new: created)
+    IMPLICIT NONE
+    REAL(KIND(1d0)),INTENT(IN)::x
+    LOGICAL,INTENT(IN)::new
+    INTEGER::r
+    qa_row=0
+    IF(qa_lrow.GT.0.AND.qa_lrow.LE.qa_nrow)THEN
+       IF(qs_near(qa_rx(qa_lrow),x))THEN
+          qa_row=qa_lrow; RETURN
+       ENDIF
+    ENDIF
+    DO r=1,qa_nrow
+       IF(qs_near(qa_rx(r),x))THEN
+          qa_row=r; qa_lrow=r; RETURN
+       ENDIF
+    ENDDO
+    IF(.NOT.new)RETURN
+    IF(qa_nrow.GE.QS_MAXR)THEN ! too many rows: start again
+       qa_ni=0; qa_nrow=0; qa_lrow=0
+       qa_row=0; RETURN
+    ENDIF
+    qa_nrow=qa_nrow+1; qa_rx(qa_nrow)=x; qa_head(qa_nrow)=0
+    qa_row=qa_nrow; qa_lrow=qa_nrow
+  END FUNCTION qa_row
+
+  SUBROUTINE qa_link(i)
+    ! (2026-12-01) entry i (just stored) into the chain of its row
+    IMPLICIT NONE
+    INTEGER,INTENT(IN)::i
+    INTEGER::r
+    r=qa_row(qa_ix(i),.TRUE.)
+    IF(r.EQ.0)THEN ! the store was emptied (too many rows): the entry alone
+       qa_ni=1
+       IF(i.NE.1)THEN
+          qa_ix(1)=qa_ix(i); qa_imu2(1)=qa_imu2(i); qa_ir(:,1)=qa_ir(:,i)
+       ENDIF
+       r=qa_row(qa_ix(1),.TRUE.)
+       qa_nxt(1)=0; qa_head(r)=1
+       RETURN
+    ENDIF
+    qa_nxt(i)=qa_head(r); qa_head(r)=i
+  END SUBROUTINE qa_link
 
   SUBROUTINE qa_in_add(x,nmu,mu2v,busy)
     ! (M15) the inelastic transforms of pA (Chebyshev nodes qa_qc) at x and the scales mu2v not in the store
@@ -9749,7 +9948,9 @@ CONTAINS
     INTEGER,INTENT(IN)::nmu
     REAL(KIND(1d0)),DIMENSION(nmu),INTENT(IN)::mu2v
     LOGICAL,INTENT(OUT),OPTIONAL::busy ! (M16) the row is being computed by another job (disk cache lock)
-    REAL(KIND(1d0)),DIMENSION(nmu)::mm
+    REAL(KIND(1d0)),DIMENSION(nmu+PSG_NSL)::mm
+    REAL(KIND(1d0))::tk
+    INTEGER::kn,k1,k2
     REAL(KIND(1d0)),DIMENSION(:,:),ALLOCATABLE::R
     INTEGER::i,j,n
     LOGICAL::dup
@@ -9765,15 +9966,35 @@ CONTAINS
        n=n+1; mm(n)=mu2v(i)
     ENDDO
     IF(n.EQ.0)RETURN
+    ! (2026-12-01) photon_scale_mode 3, a slice being filled (one scale, a node k of log10 mu2 = k/PSG_NPD): also every
+    ! node from k rounded down to PSG_BLK up to photon_scale_grid_max (fixed starts: the same batches whatever the order
+    ! of the calls). A transform costs per x (about 0.4 s), each further scale above a few GeV some ms: the slices of
+    ! the higher scales then need no new transform; the costly low scales only when asked for
+    IF(photon_scale_mode.EQ.3.AND.psg_sel.GT.0.AND.n.EQ.1)THEN
+       tk=DLOG10(mm(1))*DBLE(PSG_NPD)
+       kn=NINT(tk)
+       IF(ABS(tk-kn).LT.1d-9)THEN
+          k1=PSG_BLK*FLOOR(DBLE(kn)/DBLE(PSG_BLK))
+          k2=MAX(kn,MIN(k1+PSG_NSL-1,CEILING(2d0*DBLE(PSG_NPD)*DLOG10(photon_scale_grid_max))+1))
+          DO j=k1,k2
+             IF(j.EQ.kn)CYCLE
+             IF(qa_in_find(x,psg_mu(j)**2).GT.0)CYCLE
+             n=n+1; mm(n)=psg_mu(j)**2
+          ENDDO
+       ENDIF
+    ENDIF
     ALLOCATE(R(QA_NC,n))
     CALL inel_rhohat_cached(x,QA_NC,qa_qc,n,mm(1:n),R,busy)
     IF(PRESENT(busy))THEN
        IF(busy)RETURN
     ENDIF
-    IF(qa_ni+n.GT.QA_MAXI)qa_ni=0 ! full: start again
+    IF(qa_ni+n.GT.QA_MAXI)THEN ! full: start again
+       qa_ni=0; qa_nrow=0; qa_lrow=0
+    ENDIF
     DO i=1,n
        qa_ni=qa_ni+1
        qa_ix(qa_ni)=x; qa_imu2(qa_ni)=mm(i); qa_ir(:,qa_ni)=R(:,i)
+       CALL qa_link(qa_ni)
     ENDDO
     DEALLOCATE(R)
   END SUBROUTINE qa_in_add
@@ -13095,4 +13316,386 @@ CONTAINS
     ffe_xg%b=10d0**(-ffe_xg%v)
     ffe_xg%qw=0d0
   END SUBROUTINE ffe_build_xgrid
+
+  ! ============================================================ FS engine (2026-12-02)
+  FUNCTION fs_flux(x1,x2)
+    ! pp states 1-3 at (x1, x2) for the current scale rule: mu from the rule (rule 3: photon_scale), the slices at the
+    ! lattice nodes around it (fixed mu over each grid: no threshold crossing inside a stencil), quadratic in log10 mu2
+    ! over the nearest node and its neighbours, the slice alone when mu is on a node
+    IMPLICIT NONE
+    REAL(KIND(1d0))::fs_flux
+    REAL(KIND(1d0)),INTENT(IN)::x1,x2
+    REAL(KIND(1d0))::t,u,w(3),mu2,Lv(3),L
+    INTEGER::j,kn
+    LOGICAL::okz,okall
+    okall=.TRUE.
+    CALL fs_setup(MIN(x1,x2))
+    IF(photon_scale_mode.EQ.3)THEN
+       IF(.NOT.(photon_scale.GT.0d0))THEN
+          WRITE(*,*)"ERROR: photon_scale must be positive with photon_scale_mode = 3"
+          STOP
+       ENDIF
+       mu2=photon_scale**2
+    ELSE
+       mu2=photon_scale_mu2(x1*x2*fs_s)
+    ENDIF
+    IF(mu2.LT.FS_MU2MIN*(1d0-1d-12))THEN ! below the lattice (mu < 1 GeV): the direct evaluation (0 if not finite:
+       fs_flux=PhotonPhotonFlux_pp_eval(x1,x2) ! the inelastic photon is not defined there)
+       IF(.NOT.(ABS(fs_flux).LT.HUGE(1d0)))fs_flux=0d0
+       RETURN
+    ENDIF
+    t=fs_tk(MAX(mu2,FS_MU2MIN))
+    kn=NINT(t)
+    kn=MAX(kn,NINT(fs_tk(FS_MU2MIN))+1) ! (the stencil kn-1..kn+1 not below the lowest lattice scale)
+    u=t-kn
+    IF(ABS(u).LT.1d-12)THEN
+       w=(/0d0,1d0,0d0/)
+    ELSE ! quadratic in log10 mu2 at the nodes' own log10 mu2 (the lattice spacing changes at FS_MU2B)
+       Lv=(/DLOG10(fs_mu2k(kn-1)),DLOG10(fs_mu2k(kn)),DLOG10(fs_mu2k(kn+1))/)
+       L=DLOG10(MAX(mu2,FS_MU2MIN))
+       w(1)=(L-Lv(2))*(L-Lv(3))/((Lv(1)-Lv(2))*(Lv(1)-Lv(3)))
+       w(2)=(L-Lv(1))*(L-Lv(3))/((Lv(2)-Lv(1))*(Lv(2)-Lv(3)))
+       w(3)=(L-Lv(1))*(L-Lv(2))/((Lv(3)-Lv(1))*(Lv(3)-Lv(2)))
+    ENDIF
+    fs_flux=0d0
+    DO j=1,3
+       IF(w(j).EQ.0d0)CYCLE
+       fs_flux=fs_flux+w(j)*fs_lookup(fs_gslot(1000000+kn+j-2),x1,x2,okz)
+       okall=okall.AND.okz
+    ENDDO
+    ! not finite, or (mu < 10 GeV) a stencil with nodes <= 0 (the inelastic photon at its kinematic threshold inside
+    ! the stencil: low mu, x near 1): the direct evaluation
+    IF(.NOT.(ABS(fs_flux).LT.HUGE(1d0)).OR.(.NOT.okall.AND.mu2.LT.1d2))fs_flux=PhotonPhotonFlux_pp_eval(x1,x2)
+  END FUNCTION fs_flux
+
+  FUNCTION fs_tk(mu2)
+    ! the lattice coordinate of mu2: FS_NPDL log10 mu2 below FS_MU2B, then FS_NPD per decade (nodes at integers)
+    IMPLICIT NONE
+    REAL(KIND(1d0))::fs_tk
+    REAL(KIND(1d0)),INTENT(IN)::mu2
+    REAL(KIND(1d0))::L
+    L=DLOG10(mu2)
+    IF(L.LE.DLOG10(FS_MU2B))THEN
+       fs_tk=FS_NPDL*L
+    ELSE
+       fs_tk=FS_NPDL*DLOG10(FS_MU2B)+FS_NPD*(L-DLOG10(FS_MU2B))
+    ENDIF
+  END FUNCTION fs_tk
+
+  FUNCTION fs_mu2k(k)
+    ! the scale mu2 (GeV^2) of lattice node k (inverse of fs_tk)
+    IMPLICIT NONE
+    REAL(KIND(1d0))::fs_mu2k
+    INTEGER,INTENT(IN)::k
+    INTEGER::kb
+    kb=NINT(FS_NPDL*DLOG10(FS_MU2B))
+    IF(k.LE.kb)THEN
+       fs_mu2k=10d0**(DBLE(k)/DBLE(FS_NPDL))
+    ELSE
+       fs_mu2k=FS_MU2B*10d0**(DBLE(k-kb)/DBLE(FS_NPD))
+    ENDIF
+  END FUNCTION fs_mu2k
+
+  SUBROUTINE fs_setup(xreq)
+    ! the x nodes (down to xreq), the elastic data per node, and the grids emptied when a setting changes
+    IMPLICIT NONE
+    include 'run90.inc'
+    REAL(KIND(1d0)),INTENT(IN)::xreq
+    REAL(KIND(1d0)),DIMENSION(12)::sig
+    REAL(KIND(1d0))::umax,g1,g2
+    INTEGER::i,n0,n1,n2,k,nold
+    LOGICAL::newx
+    REAL(KIND(1d0)),DIMENSION(:),ALLOCATABLE::tu,tx,tel1,tel2
+    REAL(KIND(1d0)),DIMENSION(:,:),ALLOCATABLE::tE
+    TYPE(fs_row_t),DIMENSION(:),ALLOCATABLE::trows
+    CALL qspace_setup()
+    CALL qspace_keys()
+    IF(fs_alpha.LT.0d0)THEN ! as PhotonPhotonFlux_pp_eval
+       IF(alphaem_elasticphoton.LT.0d0)THEN
+          IF(aqedup.GT.0d0)THEN
+             fs_alpha=aqedup
+          ELSE
+             fs_alpha=0.0072992701d0
+          ENDIF
+       ELSE
+          fs_alpha=alphaem_elasticphoton
+       ENDIF
+    ENDIF
+    fs_s=4d0*e_pn(1)*e_pn(2)
+    umax=MAX(FS_UMIN8,DBLE(CEILING(-DLOG10(MAX(xreq,1d-300))))+1d0)
+    newx=umax.GT.fs_umax
+    g1=e_pn(1)/mproton; g2=e_pn(2)/mproton
+    IF(newx)THEN ! (nodes added at small x: the nodes so far keep their elastic data and rows; the grids emptied)
+       nold=0
+       IF(ALLOCATED(fs_u))nold=fs_n
+       fs_umax=umax
+       n0=NINT(-FS_WTOP/FS_H0); n1=n0+NINT(2d0/FS_H1); n2=NINT((umax-2d0)/FS_H2)
+       fs_n=1+n1+n2
+       ALLOCATE(tu(fs_n),tx(fs_n),tel1(fs_n),tel2(fs_n),tE(QS_NQ,fs_n),trows(fs_n))
+       DO i=1,fs_n
+          IF(i.LE.n0+1)THEN
+             tu(i)=FS_WTOP+(i-1)*FS_H0
+          ELSEIF(i.LE.n1+1)THEN
+             tu(i)=(i-1-n0)*FS_H1
+          ELSE
+             tu(i)=2d0+(i-1-n1)*FS_H2
+          ENDIF
+          tx(i)=1d0/(1d0+10d0**tu(i))
+       ENDDO
+       DO i=1,nold
+          tel1(i)=fs_el1(i); tel2(i)=fs_el2(i); tE(:,i)=fs_E(:,i)
+          trows(i)%k1=fs_rows(i)%k1; trows(i)%k2=fs_rows(i)%k2
+          IF(ALLOCATED(fs_rows(i)%J))CALL MOVE_ALLOC(fs_rows(i)%J,trows(i)%J)
+          IF(ALLOCATED(fs_rows(i)%C))CALL MOVE_ALLOC(fs_rows(i)%C,trows(i)%C)
+       ENDDO
+       DO i=nold+1,fs_n
+          IF(tx(i).GE.1d0)THEN
+             tE(:,i)=0d0; tel1(i)=0d0; tel2(i)=0d0
+          ELSE
+             k=qs_el(tx(i)); tE(:,i)=qs_er(:,k)
+             tel1(i)=PhotonFlux_proton_nob(tx(i),g1); tel2(i)=PhotonFlux_proton_nob(tx(i),g2)
+          ENDIF
+          trows(i)%k1=0; trows(i)%k2=-1
+       ENDDO
+       IF(ALLOCATED(fs_u))DEALLOCATE(fs_u,fs_x,fs_el1,fs_el2,fs_E,fs_rows)
+       CALL MOVE_ALLOC(tu,fs_u); CALL MOVE_ALLOC(tx,fs_x); CALL MOVE_ALLOC(tel1,fs_el1); CALL MOVE_ALLOC(tel2,fs_el2)
+       CALL MOVE_ALLOC(tE,fs_E); CALL MOVE_ALLOC(trows,fs_rows)
+       DO i=1,FS_MAXG
+          fs_grids(i)%key=HUGE(1)
+       ENDDO
+       fs_ng=0; fs_next=0
+    ENDIF
+    sig=(/DBLE(photon_final_state),0d0,0d0,& ! (the slices do not depend on the scale rule)
+         MERGE(1d0,0d0,alpha_running4photon),MERGE(1d0,0d0,inel_MSbar_counterterm),DBLE(qs_ikey),DBLE(qs_ekey),&
+         qs_b0,g1,g2,0d0,DBLE(proton_FF_correction)/)
+    IF(ANY(sig(6:12).NE.fs_sig(6:12)))THEN ! elastic data and the rows
+       DO i=1,fs_n
+          IF(fs_x(i).GE.1d0)THEN
+             fs_E(:,i)=0d0; fs_el1(i)=0d0; fs_el2(i)=0d0
+          ELSE
+             k=qs_el(fs_x(i)); fs_E(:,i)=qs_er(:,k)
+             fs_el1(i)=PhotonFlux_proton_nob(fs_x(i),g1); fs_el2(i)=PhotonFlux_proton_nob(fs_x(i),g2)
+          ENDIF
+          IF(ALLOCATED(fs_rows(i)%J))DEALLOCATE(fs_rows(i)%J)
+          IF(ALLOCATED(fs_rows(i)%C))DEALLOCATE(fs_rows(i)%C)
+          fs_rows(i)%k1=0; fs_rows(i)%k2=-1
+       ENDDO
+    ENDIF
+    IF(ANY(sig.NE.fs_sig))THEN ! the grids
+       DO i=1,FS_MAXG
+          fs_grids(i)%key=HUGE(1)
+       ENDDO
+       fs_ng=0; fs_next=0
+       fs_sig=sig
+    ENDIF
+  END SUBROUTINE fs_setup
+
+  INTEGER FUNCTION fs_gslot(key)
+    ! the grid of key (0: the rule grid; 1000000 + k: the slice at lattice node k), a new one if missing (the oldest
+    ! reused); its values unset
+    IMPLICIT NONE
+    INTEGER,INTENT(IN)::key
+    INTEGER::i
+    DO i=1,FS_MAXG
+       IF(fs_grids(i)%key.EQ.key)THEN
+          fs_gslot=i; RETURN
+       ENDIF
+    ENDDO
+    fs_next=MOD(fs_next,FS_MAXG)+1
+    i=fs_next
+    fs_grids(i)%key=key
+    IF(ALLOCATED(fs_grids(i)%Z))THEN
+       IF(SIZE(fs_grids(i)%Z,1).NE.fs_n)DEALLOCATE(fs_grids(i)%Z)
+    ENDIF
+    IF(.NOT.ALLOCATED(fs_grids(i)%Z))ALLOCATE(fs_grids(i)%Z(fs_n,fs_n))
+    fs_grids(i)%Z=FS_UNSET
+    fs_gslot=i
+  END FUNCTION fs_gslot
+
+  FUNCTION fs_lookup(g,x1,x2,ok)
+    ! grid g at (x1, x2): 8x8 Lagrange in w = -log10(x/(1-x)) of ln F (of F where a node is <= 0), the nodes filled first
+    IMPLICIT NONE
+    REAL(KIND(1d0))::fs_lookup
+    INTEGER,INTENT(IN)::g
+    REAL(KIND(1d0)),INTENT(IN)::x1,x2
+    LOGICAL,INTENT(OUT)::ok ! all nodes of the stencil > 0 (ln F interpolated)
+    REAL(KIND(1d0)),DIMENSION(FS_PX)::w1,w2
+    REAL(KIND(1d0)),DIMENSION(FS_PX,FS_PX)::Zs
+    INTEGER::i0,j0,a,b
+    ok=.TRUE.
+    IF(x1.GE.1d0.OR.x2.GE.1d0)THEN
+       fs_lookup=0d0; RETURN
+    ENDIF
+    IF(-DLOG10(x1/(1d0-x1)).LT.fs_u(1).OR.-DLOG10(x2/(1d0-x2)).LT.fs_u(1))THEN ! (beyond the top node, 1-x < 1e-5)
+       fs_lookup=0d0; RETURN
+    ENDIF
+    CALL fs_stencil(-DLOG10(x1/(1d0-x1)),i0,w1)
+    CALL fs_stencil(-DLOG10(x2/(1d0-x2)),j0,w2)
+    DO b=1,FS_PX
+       DO a=1,FS_PX
+          IF(fs_grids(g)%Z(i0+a,j0+b).EQ.FS_UNSET)fs_grids(g)%Z(i0+a,j0+b)=fs_node(g,i0+a,j0+b)
+          Zs(a,b)=fs_grids(g)%Z(i0+a,j0+b)
+       ENDDO
+    ENDDO
+    ok=ALL(Zs.GT.0d0)
+    IF(ok)THEN
+       fs_lookup=DEXP(DOT_PRODUCT(w1,MATMUL(DLOG(Zs),w2)))
+    ELSE
+       fs_lookup=DOT_PRODUCT(w1,MATMUL(Zs,w2))
+    ENDIF
+  END FUNCTION fs_lookup
+
+  SUBROUTINE fs_stencil(u,i0,w)
+    ! the FS_PX nodes i0+1..i0+FS_PX around w and their Lagrange weights (clamped at the ends)
+    IMPLICIT NONE
+    REAL(KIND(1d0)),INTENT(IN)::u
+    INTEGER,INTENT(OUT)::i0
+    REAL(KIND(1d0)),DIMENSION(FS_PX),INTENT(OUT)::w
+    INTEGER::i,a,b
+    i=1
+    DO WHILE(i.LT.fs_n.AND.fs_u(i+1).LE.u)
+       i=i+1
+    ENDDO
+    i0=MIN(MAX(i-FS_PX/2,0),fs_n-FS_PX)
+    DO a=1,FS_PX
+       w(a)=1d0
+       DO b=1,FS_PX
+          IF(b.NE.a)w(a)=w(a)*(u-fs_u(i0+b))/(fs_u(i0+a)-fs_u(i0+b))
+       ENDDO
+    ENDDO
+  END SUBROUTINE fs_stencil
+
+  FUNCTION fs_node(g,i,j)
+    ! the flux of state photon_final_state at the nodes (x_i, x_j): as PhotonPhotonFlux_pp_eval (momentum space), with the
+    ! inelastic transforms from the rows (rule grid: 6-point Lagrange in log10 mu2; slice: its lattice node)
+    IMPLICIT NONE
+    REAL(KIND(1d0))::fs_node
+    INTEGER,INTENT(IN)::g,i,j
+    REAL(KIND(1d0)),DIMENSION(QS_NQ)::J1,J2
+    REAL(KIND(1d0))::x1,x2,mu2,ael,Lee,Lei,in1,in2,el1,el2
+    INTEGER::ks
+    fs_node=0d0
+    x1=fs_x(i); x2=fs_x(j)
+    IF(x1.GE.1d0.OR.x2.GE.1d0)RETURN
+    IF(fs_grids(g)%key.GE.1000000)THEN
+       ks=fs_grids(g)%key-1000000
+       mu2=fs_mu2k(ks)
+       CALL fs_trans(i,mu2,ks,J1); CALL fs_trans(j,mu2,ks,J2)
+       IF(photon_final_state.EQ.3)THEN
+          CALL fs_row_need(i,ks,ks); CALL fs_row_need(j,ks,ks)
+       ENDIF
+       in1=fs_rows(i)%C(ks); in2=fs_rows(j)%C(ks)
+    ELSE
+       mu2=photon_scale_mu2(x1*x2*fs_s)
+       CALL fs_trans(i,mu2,-HUGE(1),J1); CALL fs_trans(j,mu2,-HUGE(1),J2)
+       in1=PhotonFlux_proton_inelastic_nob(x1,mu2); in2=PhotonFlux_proton_inelastic_nob(x2,mu2)
+    ENDIF
+    ael=alpha_norm_mu(mu2)
+    Lee=SUM(qs_w*fs_E(:,i)*fs_E(:,j))
+    Lei=SUM(qs_w*(fs_E(:,i)*J2+J1*fs_E(:,j)))
+    el1=fs_el1(i)*ael; el2=fs_el2(j)*ael
+    SELECT CASE(photon_final_state)
+    CASE(1)
+       fs_node=-fs_alpha**2/(x1*x2)*ael*Lei+el1*in2+in1*el2
+    CASE(2)
+       fs_node=fs_alpha**2/(x1*x2)*(ael**2*Lee+ael*Lei)+in1*in2
+    CASE DEFAULT
+       fs_node=(el1+in1)*(el2+in2)
+    END SELECT
+    IF(.NOT.(ABS(fs_node).LT.HUGE(1d0)))fs_node=0d0 ! (inputs not finite near x = 1, where the flux is negligible)
+  END FUNCTION fs_node
+
+  SUBROUTINE fs_trans(i,mu2,ks,J)
+    ! the inelastic transform of node x_i on the q nodes at mu2: the lattice node ks if given, else 6-point Lagrange in
+    ! log10 mu2 over the lattice (scales below FS_MU2MIN at FS_MU2MIN); the row extended first if needed
+    IMPLICIT NONE
+    INTEGER,INTENT(IN)::i,ks
+    REAL(KIND(1d0)),INTENT(IN)::mu2
+    REAL(KIND(1d0)),DIMENSION(QS_NQ),INTENT(OUT)::J
+    REAL(KIND(1d0))::t,w
+    INTEGER::kc,k,m
+    IF(photon_final_state.EQ.3)THEN ! (state 3: collinear only)
+       J=0d0; RETURN
+    ENDIF
+    IF(ks.GT.-HUGE(1))THEN
+       CALL fs_row_need(i,ks,ks)
+       J=fs_rows(i)%J(:,ks)
+       RETURN
+    ENDIF
+    t=fs_tk(MAX(mu2,FS_MU2MIN))
+    kc=FLOOR(t)
+    IF(ABS(t-NINT(t)).LT.1d-12)THEN
+       CALL fs_row_need(i,NINT(t),NINT(t))
+       J=fs_rows(i)%J(:,NINT(t))
+       RETURN
+    ENDIF
+    CALL fs_row_need(i,kc-FS_PM/2+1,kc+FS_PM/2)
+    J=0d0
+    DO k=kc-FS_PM/2+1,kc+FS_PM/2
+       w=1d0
+       DO m=kc-FS_PM/2+1,kc+FS_PM/2
+          IF(m.NE.k)w=w*(t-m)/DBLE(k-m)
+       ENDDO
+       J=J+w*fs_rows(i)%J(:,k)
+    ENDDO
+  END SUBROUTINE fs_trans
+
+  SUBROUTINE fs_row_need(i,k1,k2)
+    ! row i holds the lattice nodes k1..k2: the missing ones computed in one call (the cost of a call hardly depends on
+    ! the number of scales), in blocks of FS_BLK nodes, with (rules 0, 1) every scale up to the highest the row can need
+    ! and down to the lowest block asked for by any row so far, (rule 3) every block between the lowest and highest
+    ! asked for so far, (rule 2) the block of the stencil
+    IMPLICIT NONE
+    INTEGER,INTENT(IN)::i,k1,k2
+    REAL(KIND(1d0)),DIMENSION(:,:),ALLOCATABLE::Jn,R
+    REAL(KIND(1d0)),DIMENSION(:),ALLOCATABLE::mm,Cn,Cv
+    REAL(KIND(1d0)),DIMENSION(7)::ckey
+    INTEGER::a1,a2,n,k,m
+    IF(fs_rows(i)%k2.GE.fs_rows(i)%k1.AND.k1.GE.fs_rows(i)%k1.AND.k2.LE.fs_rows(i)%k2)RETURN
+    a1=k1; a2=k2
+    a1=FS_BLK*FLOOR(DBLE(a1)/FS_BLK); a2=FS_BLK*FLOOR(DBLE(a2)/FS_BLK)+FS_BLK-1 ! fixed blocks of FS_BLK nodes
+    IF(photon_scale_mode.LE.1)THEN ! mu ~ W: also every node up to the highest scale of the rows up to FS_PX/2 above
+       ! (mu2 = x s, at most 1e8 GeV^2; their stencils hold row i) and one node more (quadratic in mu): cheap, the later W
+       ! of the row need no new call; and down to the lowest block asked for so far
+       a2=MAX(a2,FS_BLK*FLOOR((fs_tk(MIN(MAX(photon_scale_mu2(fs_x(MAX(i-FS_PX/2,1))*fs_s),FS_MU2MIN),1d8))+1d0)/FS_BLK)&
+            +FS_BLK-1)
+       fs_klo=MIN(fs_klo,a1)
+       a1=fs_klo
+    ELSEIF(photon_scale_mode.EQ.3)THEN ! a scale per call: every block between the lowest and highest asked for so far
+       fs_klo=MIN(fs_klo,a1); fs_khi=MAX(fs_khi,a2)
+       a1=fs_klo; a2=fs_khi
+    ENDIF
+    IF(fs_rows(i)%k2.GE.fs_rows(i)%k1)THEN
+       a1=MIN(a1,fs_rows(i)%k1); a2=MAX(a2,fs_rows(i)%k2)
+    ENDIF
+    ALLOCATE(Jn(QS_NQ,a1:a2),mm(a2-a1+1),Cn(a1:a2))
+    n=0
+    DO k=a1,a2
+       IF(fs_rows(i)%k2.GE.fs_rows(i)%k1.AND.k.GE.fs_rows(i)%k1.AND.k.LE.fs_rows(i)%k2)THEN
+          Jn(:,k)=fs_rows(i)%J(:,k); Cn(k)=fs_rows(i)%C(k)
+       ELSE
+          n=n+1; mm(n)=fs_mu2k(k)
+       ENDIF
+    ENDDO
+    ALLOCATE(R(QS_NC,n),Cv(n))
+    CALL inel_rhohat_cached(fs_x(i),QS_NC,qs_qc,n,mm(1:n),R)
+    ! the collinear inelastic flux at the same scales (one coll_row; disk cache of inel_cache_dir per x and scale list)
+    ckey(1:6)=(/1d0,fs_x(i),DBLE(inel_rhohat_key()),MERGE(1d0,0d0,inel_MSbar_counterterm),mm(1),mm(n)/)
+    ckey(7)=DBLE(n)
+    IF(.NOT.vec_cache_get('fsc',ckey,Cv))THEN
+       CALL inel_coll_nob_row(fs_x(i),n,mm(1:n),Cv)
+       CALL vec_cache_put('fsc',ckey,Cv)
+    ENDIF
+    m=0
+    DO k=a1,a2
+       IF(fs_rows(i)%k2.GE.fs_rows(i)%k1.AND.k.GE.fs_rows(i)%k1.AND.k.LE.fs_rows(i)%k2)CYCLE
+       m=m+1; Jn(:,k)=MATMUL(qs_ci,R(:,m)); Cn(k)=Cv(m)
+    ENDDO
+    IF(ALLOCATED(fs_rows(i)%J))DEALLOCATE(fs_rows(i)%J)
+    IF(ALLOCATED(fs_rows(i)%C))DEALLOCATE(fs_rows(i)%C)
+    CALL MOVE_ALLOC(Jn,fs_rows(i)%J)
+    CALL MOVE_ALLOC(Cn,fs_rows(i)%C)
+    fs_rows(i)%k1=a1; fs_rows(i)%k2=a2
+  END SUBROUTINE fs_row_need
+
 END MODULE PhotonPhotonFlux
